@@ -1,0 +1,1704 @@
+import { clearLatestReplay, saveLatestReplay } from "./replay-store.js";
+
+const STORAGE_KEY = "kubkar-race-control-state-v2";
+const BROADCAST_CHANNEL = "kubkar-race-control-broadcast-v1";
+const LANE_COUNT = 4;
+const STAGE_ROUNDS = 4;
+const FINALIST_COUNT = 8;
+const POINTS_BY_POSITION = [4, 3, 2, 1];
+
+const initialState = () => ({
+  participants: [],
+  tournament: null,
+  history: [],
+  settings: {
+    shuffleOnGenerate: false,
+  },
+  webcam: {
+    bandY: 0.74,
+    bandHeight: 0.12,
+    threshold: 18,
+    autoRecord: true,
+  },
+});
+
+let state = loadState();
+const broadcastChannel =
+  typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(BROADCAST_CHANNEL) : null;
+
+const runtime = {
+  stream: null,
+  rafId: null,
+  sampleCanvas: document.createElement("canvas"),
+  sampleContext: null,
+  replay: {
+    mediaRecorder: null,
+    heatId: null,
+    chunks: [],
+    latestHeatId: null,
+    finalizing: false,
+    startedAtMs: null,
+    pendingWindow: null,
+  },
+  resultDraft: {
+    heatId: null,
+    finishOrder: [],
+  },
+  detector: {
+    armed: false,
+    armedHeatId: null,
+    baseline: null,
+    hotFrames: Array(LANE_COUNT).fill(0),
+    triggerTimes: Array(LANE_COUNT).fill(null),
+    firstTriggerAt: null,
+    lastScores: Array(LANE_COUNT).fill(0),
+    finished: false,
+  },
+};
+
+runtime.sampleContext = runtime.sampleCanvas.getContext("2d", { willReadFrequently: true });
+
+const elements = {
+  heroStats: document.querySelector("#hero-stats"),
+  participantForm: document.querySelector("#participant-form"),
+  participantName: document.querySelector("#participant-name"),
+  participantCar: document.querySelector("#participant-car"),
+  bulkForm: document.querySelector("#bulk-form"),
+  bulkInput: document.querySelector("#bulk-input"),
+  participantList: document.querySelector("#participant-list"),
+  generateEvent: document.querySelector("#generate-event"),
+  shuffleOrder: document.querySelector("#shuffle-order"),
+  openSpectator: document.querySelector("#open-spectator"),
+  resetEvent: document.querySelector("#reset-event"),
+  currentHeatCard: document.querySelector("#current-heat-card"),
+  undoButton: document.querySelector("#undo-button"),
+  roundsBoard: document.querySelector("#rounds-board"),
+  cameraStatus: document.querySelector("#camera-status"),
+  detectorReadout: document.querySelector("#detector-readout"),
+  laneScores: document.querySelector("#lane-scores"),
+  video: document.querySelector("#camera-feed"),
+  overlay: document.querySelector("#overlay-canvas"),
+  startCamera: document.querySelector("#start-camera"),
+  stopCamera: document.querySelector("#stop-camera"),
+  armDetector: document.querySelector("#arm-detector"),
+  bandY: document.querySelector("#band-y"),
+  bandHeight: document.querySelector("#band-height"),
+  threshold: document.querySelector("#threshold"),
+  autoRecord: document.querySelector("#auto-record"),
+};
+
+bindEvents();
+syncControlsFromState();
+recomputeTournamentState();
+render();
+startProcessingLoop();
+
+function bindEvents() {
+  elements.participantForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const name = elements.participantName.value.trim();
+    const carName = elements.participantCar.value.trim();
+
+    if (!name) {
+      return;
+    }
+
+    mutateState("Added participant", () => {
+      state.participants.push({
+        id: createId(),
+        name,
+        carName,
+      });
+      state.tournament = null;
+    });
+    clearReplayStorage();
+
+    elements.participantForm.reset();
+    elements.participantName.focus();
+  });
+
+  elements.bulkForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const rows = elements.bulkInput.value
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    if (!rows.length) {
+      return;
+    }
+
+    mutateState("Imported participants", () => {
+      rows.forEach((row) => {
+        const [namePart, ...carParts] = row.split(",");
+        const name = namePart?.trim();
+        const carName = carParts.join(",").trim();
+
+        if (!name) {
+          return;
+        }
+
+        state.participants.push({
+          id: createId(),
+          name,
+          carName,
+        });
+      });
+      state.tournament = null;
+    });
+    clearReplayStorage();
+
+    elements.bulkForm.reset();
+  });
+
+  elements.participantList.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-remove-participant]");
+    if (!button) {
+      return;
+    }
+
+    const participantId = button.dataset.removeParticipant;
+    mutateState("Removed participant", () => {
+      state.participants = state.participants.filter((participant) => participant.id !== participantId);
+      state.tournament = null;
+    });
+    clearReplayStorage();
+  });
+
+  elements.generateEvent.addEventListener("click", () => {
+    const validationError = validateParticipantCount(state.participants.length);
+    if (validationError) {
+      window.alert(validationError);
+      return;
+    }
+
+    mutateState("Generated tournament schedule", () => {
+      state.settings.shuffleOnGenerate = elements.shuffleOrder.checked;
+      state.tournament = buildTournament(state.participants, state.settings.shuffleOnGenerate);
+    });
+    clearReplayStorage();
+  });
+
+  elements.openSpectator?.addEventListener("click", openSpectatorScreen);
+
+  elements.resetEvent.addEventListener("click", () => {
+    const confirmed = window.confirm("Reset the full event and remove participants, schedule, and history?");
+    if (!confirmed) {
+      return;
+    }
+
+    state = initialState();
+    resetDetector("Event reset.");
+    clearDraft();
+    persistState();
+    clearReplayStorage();
+    syncControlsFromState();
+    render();
+  });
+
+  elements.undoButton.addEventListener("click", undoLastChange);
+
+  elements.currentHeatCard.addEventListener("click", (event) => {
+    const addPlacement = event.target.closest("[data-add-placement]");
+    if (addPlacement) {
+      addPlacementToDraft(addPlacement.dataset.heatId, Number(addPlacement.dataset.addPlacement));
+      return;
+    }
+
+    if (event.target.closest("[data-clear-draft]")) {
+      clearDraft();
+      render();
+      return;
+    }
+
+    if (event.target.closest("[data-back-draft]")) {
+      removeLastDraftPlacement();
+      render();
+      return;
+    }
+
+    const commitDraft = event.target.closest("[data-commit-draft]");
+    if (commitDraft) {
+      commitDraftResult(commitDraft.dataset.commitDraft);
+      return;
+    }
+
+    const clearHeatButton = event.target.closest("[data-clear-heat]");
+    if (clearHeatButton) {
+      clearHeatResult(clearHeatButton.dataset.clearHeat, true);
+    }
+  });
+
+  elements.roundsBoard.addEventListener("click", (event) => {
+    const clearButton = event.target.closest("[data-clear-heat]");
+    if (!clearButton) {
+      return;
+    }
+
+    clearHeatResult(clearButton.dataset.clearHeat, true);
+  });
+
+  elements.startCamera.addEventListener("click", startCamera);
+  elements.stopCamera.addEventListener("click", stopCamera);
+  elements.armDetector.addEventListener("click", armDetector);
+
+  elements.bandY.addEventListener("input", () => {
+    state.webcam.bandY = Number(elements.bandY.value);
+    persistState();
+    renderDetectorReadout();
+  });
+
+  elements.bandHeight.addEventListener("input", () => {
+    state.webcam.bandHeight = Number(elements.bandHeight.value);
+    persistState();
+    renderDetectorReadout();
+  });
+
+  elements.threshold.addEventListener("input", () => {
+    state.webcam.threshold = Number(elements.threshold.value);
+    persistState();
+    renderDetectorReadout();
+  });
+
+  elements.autoRecord.addEventListener("change", () => {
+    state.webcam.autoRecord = elements.autoRecord.checked;
+    persistState();
+    renderDetectorReadout();
+  });
+}
+
+function syncControlsFromState() {
+  elements.shuffleOrder.checked = state.settings.shuffleOnGenerate;
+  elements.bandY.value = String(state.webcam.bandY);
+  elements.bandHeight.value = String(state.webcam.bandHeight);
+  elements.threshold.value = String(state.webcam.threshold);
+  elements.autoRecord.checked = state.webcam.autoRecord;
+}
+
+function loadState() {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) {
+      return initialState();
+    }
+
+    const parsed = JSON.parse(raw);
+    return {
+      ...initialState(),
+      ...parsed,
+      settings: { ...initialState().settings, ...(parsed.settings || {}) },
+      webcam: { ...initialState().webcam, ...(parsed.webcam || {}) },
+      tournament: parsed.tournament || null,
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+    };
+  } catch {
+    return initialState();
+  }
+}
+
+function persistState() {
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  broadcastChannel?.postMessage({ type: "state-updated", at: Date.now() });
+}
+
+function mutateState(label, updater) {
+  state.history.push({
+    label,
+    snapshot: JSON.stringify({
+      participants: state.participants,
+      tournament: state.tournament,
+      settings: state.settings,
+      webcam: state.webcam,
+    }),
+  });
+
+  if (state.history.length > 40) {
+    state.history = state.history.slice(-40);
+  }
+
+  updater();
+  resetDetector();
+  clearDraft();
+  recomputeTournamentState();
+  persistState();
+  render();
+}
+
+function undoLastChange() {
+  const previous = state.history.pop();
+  if (!previous) {
+    return;
+  }
+
+  const restored = JSON.parse(previous.snapshot);
+  state.participants = restored.participants || [];
+  state.tournament = restored.tournament || null;
+  state.settings = { ...state.settings, ...(restored.settings || {}) };
+  state.webcam = { ...state.webcam, ...(restored.webcam || {}) };
+  clearDraft();
+  resetDetector("Last change undone.");
+  syncControlsFromState();
+  recomputeTournamentState();
+  persistState();
+  clearReplayStorage();
+  render();
+}
+
+function openSpectatorScreen() {
+  window.open("./spectator.html", "kubkar-spectator", "noopener,noreferrer");
+}
+
+function clearReplayStorage() {
+  runtime.replay.latestHeatId = null;
+  runtime.replay.pendingWindow = null;
+  clearLatestReplay().catch(() => {});
+  broadcastChannel?.postMessage({ type: "replay-cleared", at: Date.now() });
+}
+
+function createId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+
+  return `id-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function validateParticipantCount(count) {
+  if (count < FINALIST_COUNT) {
+    return `Add at least ${FINALIST_COUNT} racers before generating this tournament format.`;
+  }
+
+  if (count % LANE_COUNT !== 0) {
+    return "This format currently requires the number of racers to be divisible by 4 so every round has full four-car heats.";
+  }
+
+  return null;
+}
+
+function buildTournament(participants, shouldShuffle) {
+  const registrationOrder = participants.map((participant) => participant.id);
+  const scheduleOrder = shouldShuffle ? shuffleArray(registrationOrder) : registrationOrder;
+
+  return {
+    format: "points-qualifier-v1",
+    registrationOrder,
+    stages: {
+      preliminary: buildStage("preliminary", "Preliminary", scheduleOrder),
+      final: {
+        key: "final",
+        label: "Final",
+        racerIds: [],
+        heats: [],
+        standings: [],
+        completed: false,
+        status: "locked",
+      },
+    },
+  };
+}
+
+function buildStage(stageKey, label, participantIds) {
+  const heatAssignments = createStageAssignments(participantIds);
+  const heats = [];
+
+  heatAssignments.forEach((roundHeats, roundIndex) => {
+    roundHeats.forEach((laneAssignments, heatIndex) => {
+      heats.push({
+        id: `${stageKey}-round-${roundIndex + 1}-heat-${heatIndex + 1}`,
+        stageKey,
+        stageLabel: label,
+        roundNumber: roundIndex + 1,
+        heatNumber: heatIndex + 1,
+        laneAssignments: laneAssignments.map((participantId, laneIndex) => ({
+          lane: laneIndex + 1,
+          participantId,
+        })),
+        finishOrder: [],
+        resultMode: null,
+        completedAt: null,
+      });
+    });
+  });
+
+  return {
+    key: stageKey,
+    label,
+    racerIds: [...participantIds],
+    heats,
+    standings: [],
+    completed: false,
+    status: "ready",
+  };
+}
+
+function createStageAssignments(participantIds) {
+  const bucketSize = participantIds.length / LANE_COUNT;
+  const bucketsByRound = Array.from({ length: STAGE_ROUNDS }, () =>
+    Array.from({ length: LANE_COUNT }, () => []),
+  );
+
+  participantIds.forEach((participantId, seedIndex) => {
+    for (let roundIndex = 0; roundIndex < STAGE_ROUNDS; roundIndex += 1) {
+      const laneIndex = (seedIndex + roundIndex) % LANE_COUNT;
+      bucketsByRound[roundIndex][laneIndex].push(participantId);
+    }
+  });
+
+  const identity = Array.from({ length: bucketSize }, (_, index) => index);
+  let bestPlan = assemblePlan(bucketsByRound, Array.from({ length: STAGE_ROUNDS }, () => [
+    identity,
+    identity,
+    identity,
+    identity,
+  ]));
+  let bestScore = scorePlan(bestPlan);
+  const attempts = Math.max(120, bucketSize * 80);
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const permutations = Array.from({ length: STAGE_ROUNDS }, () =>
+      Array.from({ length: LANE_COUNT }, (_, laneIndex) =>
+        laneIndex === 0 ? [...identity] : shuffleArray(identity),
+      ),
+    );
+
+    const candidate = assemblePlan(bucketsByRound, permutations);
+    const score = scorePlan(candidate);
+    if (score < bestScore) {
+      bestScore = score;
+      bestPlan = candidate;
+    }
+  }
+
+  return bestPlan;
+}
+
+function assemblePlan(bucketsByRound, permutations) {
+  return bucketsByRound.map((roundBuckets, roundIndex) => {
+    const heatCount = roundBuckets[0].length;
+    return Array.from({ length: heatCount }, (_, heatIndex) =>
+      Array.from({ length: LANE_COUNT }, (_, laneIndex) => {
+        const bucket = roundBuckets[laneIndex];
+        const position = permutations[roundIndex][laneIndex][heatIndex];
+        return bucket[position];
+      }),
+    );
+  });
+}
+
+function scorePlan(plan) {
+  const pairCounts = new Map();
+  const heatCounts = new Map();
+
+  plan.forEach((roundHeats) => {
+    roundHeats.forEach((heat) => {
+      const heatKey = [...heat].sort().join("|");
+      heatCounts.set(heatKey, (heatCounts.get(heatKey) || 0) + 1);
+
+      for (let left = 0; left < heat.length; left += 1) {
+        for (let right = left + 1; right < heat.length; right += 1) {
+          const pairKey = [heat[left], heat[right]].sort().join("|");
+          pairCounts.set(pairKey, (pairCounts.get(pairKey) || 0) + 1);
+        }
+      }
+    });
+  });
+
+  let score = 0;
+
+  pairCounts.forEach((count) => {
+    if (count > 1) {
+      score += (count - 1) * (count - 1) * 12;
+    }
+  });
+
+  heatCounts.forEach((count) => {
+    if (count > 1) {
+      score += (count - 1) * 40;
+    }
+  });
+
+  return score;
+}
+
+function shuffleArray(items) {
+  const copy = [...items];
+  for (let index = copy.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [copy[index], copy[swapIndex]] = [copy[swapIndex], copy[index]];
+  }
+  return copy;
+}
+
+function recomputeTournamentState() {
+  if (!state.tournament) {
+    return;
+  }
+
+  const prelim = state.tournament.stages.preliminary;
+  const finalStage = state.tournament.stages.final;
+
+  prelim.standings = computeStageStandings(
+    prelim,
+    state.tournament.registrationOrder || prelim.racerIds,
+  );
+  prelim.completed = prelim.heats.every(isHeatComplete);
+  prelim.status = prelim.completed ? "complete" : "running";
+
+  if (!prelim.completed) {
+    finalStage.racerIds = [];
+    finalStage.heats = [];
+    finalStage.standings = [];
+    finalStage.completed = false;
+    finalStage.status = "locked";
+    return;
+  }
+
+  const finalists = prelim.standings.slice(0, FINALIST_COUNT).map((row) => row.participantId);
+
+  if (finalists.length < FINALIST_COUNT) {
+    finalStage.racerIds = [];
+    finalStage.heats = [];
+    finalStage.standings = [];
+    finalStage.completed = false;
+    finalStage.status = "needs-eight";
+    return;
+  }
+
+  const finalistsChanged = JSON.stringify(finalStage.racerIds) !== JSON.stringify(finalists);
+  if (finalistsChanged || !finalStage.heats.length) {
+    const rebuilt = buildStage("final", "Final", finalists);
+    finalStage.racerIds = rebuilt.racerIds;
+    finalStage.heats = rebuilt.heats;
+    finalStage.standings = [];
+    finalStage.completed = false;
+    finalStage.status = "running";
+  }
+
+  finalStage.standings = computeStageStandings(finalStage, finalists);
+  finalStage.completed = finalStage.heats.every(isHeatComplete);
+  finalStage.status = finalStage.completed ? "complete" : "running";
+}
+
+function computeStageStandings(stage, seedOrder) {
+  const seedMap = new Map(seedOrder.map((participantId, index) => [participantId, index]));
+  const rows = stage.racerIds.map((participantId) => ({
+    participantId,
+    points: 0,
+    heats: 0,
+    firsts: 0,
+    seconds: 0,
+    thirds: 0,
+    fourths: 0,
+  }));
+  const rowMap = new Map(rows.map((row) => [row.participantId, row]));
+
+  stage.heats.forEach((heat) => {
+    if (!isHeatComplete(heat)) {
+      return;
+    }
+
+    heat.finishOrder.forEach((lane, positionIndex) => {
+      const participantId = heat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+      const row = rowMap.get(participantId);
+      if (!row) {
+        return;
+      }
+
+      row.points += POINTS_BY_POSITION[positionIndex] || 0;
+      row.heats += 1;
+
+      if (positionIndex === 0) {
+        row.firsts += 1;
+      } else if (positionIndex === 1) {
+        row.seconds += 1;
+      } else if (positionIndex === 2) {
+        row.thirds += 1;
+      } else if (positionIndex === 3) {
+        row.fourths += 1;
+      }
+    });
+  });
+
+  rows.sort((left, right) => {
+    return (
+      right.points - left.points ||
+      right.firsts - left.firsts ||
+      right.seconds - left.seconds ||
+      right.thirds - left.thirds ||
+      left.fourths - right.fourths ||
+      (seedMap.get(left.participantId) || 0) - (seedMap.get(right.participantId) || 0)
+    );
+  });
+
+  return rows.map((row, index) => ({
+    ...row,
+    rank: index + 1,
+  }));
+}
+
+function isHeatComplete(heat) {
+  return heat.finishOrder.length === heat.laneAssignments.length;
+}
+
+function getHeatContextById(heatId) {
+  if (!state.tournament) {
+    return null;
+  }
+
+  for (const stage of [state.tournament.stages.preliminary, state.tournament.stages.final]) {
+    const heat = stage.heats.find((candidate) => candidate.id === heatId);
+    if (heat) {
+      return { stage, heat };
+    }
+  }
+
+  return null;
+}
+
+function getParticipantById(participantId) {
+  return state.participants.find((participant) => participant.id === participantId) || null;
+}
+
+function getCurrentHeat() {
+  if (!state.tournament) {
+    return null;
+  }
+
+  for (const stage of [state.tournament.stages.preliminary, state.tournament.stages.final]) {
+    const nextHeat = stage.heats.find((heat) => !isHeatComplete(heat));
+    if (nextHeat) {
+      return nextHeat;
+    }
+  }
+
+  return null;
+}
+
+function getChampion() {
+  const finalStage = state.tournament?.stages.final;
+  if (!finalStage?.completed || !finalStage.standings.length) {
+    return null;
+  }
+
+  return finalStage.standings[0].participantId;
+}
+
+function ensureDraftForHeat(heatId) {
+  if (runtime.resultDraft.heatId !== heatId) {
+    runtime.resultDraft = {
+      heatId,
+      finishOrder: [],
+    };
+  }
+
+  return runtime.resultDraft;
+}
+
+function clearDraft() {
+  runtime.resultDraft = {
+    heatId: null,
+    finishOrder: [],
+  };
+}
+
+function addPlacementToDraft(heatId, lane) {
+  const context = getHeatContextById(heatId);
+  if (!context || isHeatComplete(context.heat)) {
+    return;
+  }
+
+  const draft = ensureDraftForHeat(heatId);
+  if (draft.finishOrder.includes(lane)) {
+    return;
+  }
+
+  draft.finishOrder.push(lane);
+  render();
+}
+
+function removeLastDraftPlacement() {
+  if (!runtime.resultDraft.finishOrder.length) {
+    return;
+  }
+
+  runtime.resultDraft.finishOrder.pop();
+}
+
+function commitDraftResult(heatId) {
+  const context = getHeatContextById(heatId);
+  if (!context) {
+    return;
+  }
+
+  const expectedLength = context.heat.laneAssignments.length;
+  const draft = ensureDraftForHeat(heatId);
+  if (draft.finishOrder.length !== expectedLength) {
+    return;
+  }
+
+  recordHeatResult(heatId, draft.finishOrder, "manual");
+}
+
+function setDraftOrder(heatId, finishOrder) {
+  runtime.resultDraft = {
+    heatId,
+    finishOrder: [...finishOrder],
+  };
+}
+
+function recordHeatResult(heatId, finishOrder, mode) {
+  const context = getHeatContextById(heatId);
+  if (!context) {
+    return;
+  }
+
+  const expectedLanes = context.heat.laneAssignments.map((entry) => entry.lane).sort((left, right) => left - right);
+  const submittedLanes = [...finishOrder].sort((left, right) => left - right);
+  if (JSON.stringify(expectedLanes) !== JSON.stringify(submittedLanes)) {
+    return;
+  }
+
+  const replayHeat = {
+    ...context.heat,
+    finishOrder: [...finishOrder],
+    resultMode: mode,
+  };
+  finalizeReplayForHeat(heatId, replayHeat, getReplayWindowForHeat(heatId)).catch(() => {});
+
+  mutateState(`Recorded result for ${labelHeat(context.heat)}`, () => {
+    context.heat.finishOrder = [...finishOrder];
+    context.heat.resultMode = mode;
+    context.heat.completedAt = new Date().toISOString();
+  });
+
+  const summary = formatFinishOrder(context.heat);
+  renderDetectorReadout(`${labelHeat(context.heat)} recorded: ${summary}.`);
+}
+
+function clearHeatResult(heatId, shouldTrackHistory = false) {
+  const context = getHeatContextById(heatId);
+  if (!context || !isHeatComplete(context.heat)) {
+    return;
+  }
+
+  const action = () => {
+    context.heat.finishOrder = [];
+    context.heat.resultMode = null;
+    context.heat.completedAt = null;
+  };
+
+  if (shouldTrackHistory) {
+    mutateState(`Cleared result for ${labelHeat(context.heat)}`, action);
+  } else {
+    action();
+    clearDraft();
+    resetDetector();
+    recomputeTournamentState();
+    persistState();
+    render();
+  }
+
+  if (runtime.replay.latestHeatId === heatId) {
+    clearReplayStorage();
+  }
+
+  if (runtime.replay.pendingWindow?.heatId === heatId) {
+    runtime.replay.pendingWindow = null;
+  }
+
+  renderDetectorReadout(`${labelHeat(context.heat)} reset and ready for a rerun.`);
+}
+
+function labelHeat(heat) {
+  return `${heat.stageLabel} · Round ${heat.roundNumber}, Heat ${heat.heatNumber}`;
+}
+
+function formatFinishOrder(heat) {
+  return heat.finishOrder
+    .map((lane, index) => {
+      const participantId = heat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+      const participant = getParticipantById(participantId);
+      return `${ordinal(index + 1)} ${participant?.name || `Lane ${lane}`}`;
+    })
+    .join(" · ");
+}
+
+function ordinal(position) {
+  const labels = ["1st", "2nd", "3rd", "4th"];
+  return labels[position - 1] || `${position}th`;
+}
+
+function render() {
+  renderHeroStats();
+  renderParticipants();
+  renderCurrentHeat();
+  renderStages();
+  renderDetectorReadout();
+  renderLaneScores();
+  updateCameraStatus();
+  syncReplayCapture();
+}
+
+function renderHeroStats() {
+  const prelim = state.tournament?.stages.preliminary;
+  const finalStage = state.tournament?.stages.final;
+  const prelimDone = prelim ? prelim.heats.filter(isHeatComplete).length : 0;
+  const prelimTotal = prelim?.heats.length || 0;
+  const finalDone = finalStage ? finalStage.heats.filter(isHeatComplete).length : 0;
+  const finalTotal = finalStage?.heats.length || 0;
+  const championId = getChampion();
+  const currentHeat = getCurrentHeat();
+
+  elements.heroStats.innerHTML = `
+    <div class="hero-stats-grid">
+      <div class="stat-card">
+        <strong>${state.participants.length}</strong>
+        <span>registered racers</span>
+      </div>
+      <div class="stat-card">
+        <strong>${prelimTotal ? `${prelimDone}/${prelimTotal}` : "0"}</strong>
+        <span>preliminary heats complete</span>
+      </div>
+      <div class="stat-card">
+        <strong>${finalTotal ? `${finalDone}/${finalTotal}` : "Locked"}</strong>
+        <span>final heats complete</span>
+      </div>
+      <div class="stat-card">
+        <strong>${championId ? escapeHtml(describeParticipant(championId)) : currentHeat ? "Live" : "Ready"}</strong>
+        <span>${championId ? "champion" : currentHeat ? labelHeat(currentHeat) : "awaiting setup"}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderParticipants() {
+  if (!state.participants.length) {
+    elements.participantList.className = "participant-list empty-state";
+    elements.participantList.textContent = "Add racers to build the event.";
+    return;
+  }
+
+  elements.participantList.className = "participant-list";
+  elements.participantList.innerHTML = state.participants
+    .map(
+      (participant, index) => `
+        <div class="participant-row">
+          <div class="participant-badge">${index + 1}</div>
+          <div class="participant-meta">
+            <strong>${escapeHtml(participant.name)}</strong>
+            <span>${escapeHtml(participant.carName || "No car name")}</span>
+          </div>
+          <button
+            class="remove-button"
+            title="Remove ${escapeHtml(participant.name)}"
+            data-remove-participant="${participant.id}"
+          >
+            ×
+          </button>
+        </div>
+      `,
+    )
+    .join("");
+}
+
+function renderCurrentHeat() {
+  const championId = getChampion();
+  const currentHeat = getCurrentHeat();
+
+  if (!state.tournament) {
+    elements.currentHeatCard.className = "current-heat-card empty-state";
+    elements.currentHeatCard.textContent = "Generate the tournament schedule to start racing.";
+    return;
+  }
+
+  if (championId) {
+    const champion = getParticipantById(championId);
+    elements.currentHeatCard.className = "current-heat-card";
+    elements.currentHeatCard.innerHTML = `
+      <div class="current-heat-header">
+        <div>
+          <p class="panel-kicker">Champion</p>
+          <h3>${escapeHtml(champion?.name || "Winner")}</h3>
+          <p class="subtle">${escapeHtml(champion?.carName || "Final standings complete")}</p>
+        </div>
+        <div class="pill good">Event complete</div>
+      </div>
+      <div class="detector-readout">
+        ${escapeHtml(champion?.name || "Winner")} topped the final-stage standings. Undo or rerun a heat if the finish order needs correction.
+      </div>
+    `;
+    return;
+  }
+
+  if (!currentHeat) {
+    elements.currentHeatCard.className = "current-heat-card empty-state";
+    elements.currentHeatCard.textContent = "All available heats are complete.";
+    return;
+  }
+
+  const draft = ensureDraftForHeat(currentHeat.id);
+  const placementMap = new Map(draft.finishOrder.map((lane, index) => [lane, index + 1]));
+  const nextPlacement = draft.finishOrder.length + 1;
+  const finishOrderSummary = draft.finishOrder.length
+    ? draft.finishOrder
+        .map((lane, index) => {
+          const participantId = currentHeat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+          return `<span class="placement-chip">${ordinal(index + 1)} · ${escapeHtml(describeParticipant(participantId))}</span>`;
+        })
+        .join("")
+    : '<span class="subtle">Choose finish order from 1st through 4th.</span>';
+
+  elements.currentHeatCard.className = "current-heat-card";
+  elements.currentHeatCard.innerHTML = `
+    <div class="current-heat-header">
+      <div>
+        <p class="panel-kicker">${escapeHtml(currentHeat.stageLabel)} Stage</p>
+        <h3>${labelHeat(currentHeat)}</h3>
+        <p class="subtle">Points: 1st = 4, 2nd = 3, 3rd = 2, 4th = 1</p>
+      </div>
+      <div class="pill neutral">${escapeHtml(`Mark ${ordinal(Math.min(nextPlacement, 4))}`)}</div>
+    </div>
+    <div class="lane-list">
+      ${currentHeat.laneAssignments
+        .map((entry) => {
+          const participant = getParticipantById(entry.participantId);
+          const placement = placementMap.get(entry.lane);
+          return `
+            <div class="lane-entry">
+              <div class="lane-marker lane-${entry.lane}">${entry.lane}</div>
+              <div>
+                <strong>${escapeHtml(participant?.name || `Lane ${entry.lane}`)}</strong>
+                <span>${escapeHtml(participant?.carName || "No car name")}</span>
+              </div>
+              ${
+                placement
+                  ? `<div class="pill good">${ordinal(placement)}</div>`
+                  : `
+                    <button
+                      class="lane-action lane-${entry.lane}"
+                      data-heat-id="${currentHeat.id}"
+                      data-add-placement="${entry.lane}"
+                    >
+                      Mark ${ordinal(nextPlacement)}
+                    </button>
+                  `
+              }
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+    <div class="placement-strip">${finishOrderSummary}</div>
+    <div class="button-row">
+      <button class="ghost-button" data-back-draft ${draft.finishOrder.length ? "" : "disabled"}>Back One</button>
+      <button class="ghost-button" data-clear-draft ${draft.finishOrder.length ? "" : "disabled"}>Clear Order</button>
+      <button class="primary-button" data-commit-draft="${currentHeat.id}" ${
+        draft.finishOrder.length === currentHeat.laneAssignments.length ? "" : "disabled"
+      }>
+        Record Result
+      </button>
+    </div>
+  `;
+}
+
+function renderStages() {
+  if (!state.tournament) {
+    elements.roundsBoard.className = "rounds-board empty-state";
+    elements.roundsBoard.textContent = "The preliminary and final schedules will appear here after generation.";
+    return;
+  }
+
+  const currentHeat = getCurrentHeat();
+  const stageMarkup = [state.tournament.stages.preliminary, state.tournament.stages.final]
+    .map((stage) => renderStageSection(stage, currentHeat))
+    .join("");
+
+  elements.roundsBoard.className = "rounds-board";
+  elements.roundsBoard.innerHTML = stageMarkup;
+}
+
+function renderStageSection(stage, currentHeat) {
+  const completedCount = stage.heats.filter(isHeatComplete).length;
+  const statusLabel =
+    stage.status === "locked"
+      ? "Waiting on preliminary results"
+      : stage.status === "needs-eight"
+        ? "Eight finalists required"
+        : stage.completed
+          ? "Complete"
+          : "Running";
+
+  const standingsMarkup = stage.standings.length
+    ? `
+      <div class="standings-card">
+        <div class="stage-meta">
+          <div class="pill ${stage.completed ? "good" : "neutral"}">${escapeHtml(statusLabel)}</div>
+          <span>${completedCount}/${stage.heats.length} heats complete</span>
+        </div>
+        <div class="standings-table-wrap">
+          <table class="standings-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Racer</th>
+                <th>Pts</th>
+                <th>1st</th>
+                <th>2nd</th>
+                <th>3rd</th>
+                <th>4th</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${stage.standings
+                .map((row) => {
+                  const participant = getParticipantById(row.participantId);
+                  return `
+                    <tr class="${stage.key === "preliminary" && row.rank === FINALIST_COUNT ? "cutoff-row" : ""}">
+                      <td>${row.rank}</td>
+                      <td>${escapeHtml(participant?.name || "Unknown racer")}</td>
+                      <td>${row.points}</td>
+                      <td>${row.firsts}</td>
+                      <td>${row.seconds}</td>
+                      <td>${row.thirds}</td>
+                      <td>${row.fourths}</td>
+                    </tr>
+                  `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `
+    : `
+      <div class="standings-card empty-state">
+        ${
+          stage.key === "final"
+            ? "Top 8 standings from the preliminary stage will populate the final schedule automatically."
+            : "Standings will populate after the first heat is recorded."
+        }
+      </div>
+    `;
+
+  const roundGroups = stage.heats.length
+    ? Array.from({ length: STAGE_ROUNDS }, (_, roundIndex) => {
+        const heats = stage.heats.filter((heat) => heat.roundNumber === roundIndex + 1);
+        return `
+          <section class="round-group">
+            <h4>Round ${roundIndex + 1}</h4>
+            ${heats
+              .map((heat) => {
+                const classes = [
+                  "heat-card",
+                  currentHeat?.id === heat.id ? "current" : "",
+                  isHeatComplete(heat) ? "completed" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+
+                return `
+                  <article class="${classes}">
+                    <div class="heat-card-header">
+                      <div>
+                        <h3>${labelHeat(heat)}</h3>
+                      </div>
+                      <div class="pill ${isHeatComplete(heat) ? "good" : "neutral"}">
+                        ${isHeatComplete(heat) ? escapeHtml(heat.resultMode || "recorded") : "pending"}
+                      </div>
+                    </div>
+                    <div class="lane-list">
+                      ${heat.laneAssignments
+                        .map((entry) => {
+                          const participant = getParticipantById(entry.participantId);
+                          return `
+                            <div class="heat-mini-lane">
+                              <div class="lane-marker lane-${entry.lane}">${entry.lane}</div>
+                              <span><strong>${escapeHtml(participant?.name || "Unknown racer")}</strong></span>
+                            </div>
+                          `;
+                        })
+                        .join("")}
+                    </div>
+                    <div class="heat-footer">
+                      <span>${heat.completedAt ? formatTimestamp(heat.completedAt) : "No result recorded yet"}</span>
+                      <span class="winner-line">${isHeatComplete(heat) ? escapeHtml(formatFinishOrder(heat)) : ""}</span>
+                    </div>
+                    <div class="button-row">
+                      <button class="ghost-button" data-clear-heat="${heat.id}" ${isHeatComplete(heat) ? "" : "disabled"}>
+                        Rerun
+                      </button>
+                    </div>
+                  </article>
+                `;
+              })
+              .join("")}
+          </section>
+        `;
+      }).join("")
+    : `
+      <div class="standings-card empty-state">
+        ${
+          stage.key === "final"
+            ? "The final schedule unlocks after all preliminary heats are complete and the top 8 are known."
+            : "No heats generated."
+        }
+      </div>
+    `;
+
+  return `
+    <section class="round-column stage-column">
+      <div class="stage-header">
+        <div>
+          <p class="panel-kicker">${escapeHtml(stage.key === "preliminary" ? "Qualifier" : "Championship")}</p>
+          <h3>${escapeHtml(stage.label)}</h3>
+        </div>
+        <div class="stage-meta">
+          <span>${stage.racerIds.length ? `${stage.racerIds.length} racers` : "Locked"}</span>
+        </div>
+      </div>
+      ${standingsMarkup}
+      ${roundGroups}
+    </section>
+  `;
+}
+
+function describeParticipant(participantId) {
+  const participant = getParticipantById(participantId);
+  if (!participant) {
+    return "Unknown racer";
+  }
+
+  return participant.carName ? `${participant.name} (${participant.carName})` : participant.name;
+}
+
+async function startCamera() {
+  if (runtime.stream) {
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: "environment",
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
+
+    runtime.stream = stream;
+    elements.video.srcObject = stream;
+    await elements.video.play();
+    resizeOverlay();
+    syncReplayCapture();
+    renderDetectorReadout("Camera live. Align the finish band and arm detection to capture full finish order.");
+    updateCameraStatus();
+  } catch (error) {
+    renderDetectorReadout(`Camera access failed: ${error.message}`);
+    updateCameraStatus("Camera error");
+  }
+}
+
+function stopCamera() {
+  if (!runtime.stream) {
+    return;
+  }
+
+  const stream = runtime.stream;
+  runtime.stream = null;
+  stopReplayCapture(false);
+  stream.getTracks().forEach((track) => track.stop());
+  elements.video.srcObject = null;
+  resetDetector("Camera stopped.");
+  updateCameraStatus();
+}
+
+function updateCameraStatus(forcedText) {
+  const text = forcedText || (runtime.stream ? "Camera live" : "Camera offline");
+  elements.cameraStatus.textContent = text;
+  elements.cameraStatus.className = `pill ${runtime.stream ? "good" : "neutral"}`;
+}
+
+function pickReplayMimeType() {
+  if (typeof MediaRecorder === "undefined") {
+    return null;
+  }
+
+  const candidates = [
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+  ];
+
+  return candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate)) || "";
+}
+
+function syncReplayCapture() {
+  if (!runtime.stream || typeof MediaRecorder === "undefined") {
+    stopReplayCapture(false);
+    return;
+  }
+
+  if (runtime.replay.finalizing) {
+    return;
+  }
+
+  const currentHeat = getCurrentHeat();
+  if (!currentHeat) {
+    stopReplayCapture(false);
+    return;
+  }
+
+  if (runtime.replay.heatId === currentHeat.id && runtime.replay.mediaRecorder?.state === "recording") {
+    return;
+  }
+
+  if (runtime.replay.mediaRecorder) {
+    stopReplayCapture(false);
+  }
+
+  const mimeType = pickReplayMimeType();
+  if (mimeType === null) {
+    return;
+  }
+
+  try {
+    const recorder = mimeType
+      ? new MediaRecorder(runtime.stream, { mimeType })
+      : new MediaRecorder(runtime.stream);
+
+    runtime.replay.heatId = currentHeat.id;
+    runtime.replay.chunks = [];
+    runtime.replay.startedAtMs = performance.now();
+    runtime.replay.pendingWindow = null;
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        runtime.replay.chunks.push(event.data);
+      }
+    };
+    recorder.onstop = () => {
+      runtime.replay.mediaRecorder = null;
+      runtime.replay.heatId = null;
+      runtime.replay.chunks = [];
+      runtime.replay.finalizing = false;
+      runtime.replay.startedAtMs = null;
+      syncReplayCapture();
+    };
+    recorder.start(250);
+    runtime.replay.mediaRecorder = recorder;
+  } catch {
+    runtime.replay.mediaRecorder = null;
+    runtime.replay.heatId = null;
+    runtime.replay.chunks = [];
+    runtime.replay.finalizing = false;
+    runtime.replay.startedAtMs = null;
+  }
+}
+
+function stopReplayCapture(keepFinalizing) {
+  const recorder = runtime.replay.mediaRecorder;
+  if (!recorder) {
+    runtime.replay.finalizing = false;
+    return;
+  }
+
+  runtime.replay.finalizing = keepFinalizing;
+  if (recorder.state !== "inactive") {
+    recorder.stop();
+  }
+}
+
+function getReplayWindowForHeat(heatId) {
+  if (runtime.replay.pendingWindow?.heatId === heatId) {
+    return runtime.replay.pendingWindow;
+  }
+
+  if (
+    runtime.replay.heatId === heatId &&
+    runtime.replay.startedAtMs !== null &&
+    runtime.detector.triggerTimes.some((value) => value !== null)
+  ) {
+    const triggerTimes = runtime.detector.triggerTimes.filter((value) => value !== null);
+    const firstTriggerMs = Math.min(...triggerTimes);
+    const lastTriggerMs = Math.max(...triggerTimes);
+    const clipStartSec = Math.max(0, (firstTriggerMs - runtime.replay.startedAtMs - 1000) / 1000);
+    const clipEndSec = Math.max(clipStartSec + 0.5, (lastTriggerMs - runtime.replay.startedAtMs + 3000) / 1000);
+    return {
+      heatId,
+      clipStartSec,
+      clipEndSec,
+    };
+  }
+
+  return null;
+}
+
+async function finalizeReplayForHeat(heatId, heat, replayWindow) {
+  if (!runtime.stream || runtime.replay.heatId !== heatId || !runtime.replay.mediaRecorder) {
+    return;
+  }
+
+  const recorder = runtime.replay.mediaRecorder;
+  const chunks = runtime.replay.chunks;
+  const mimeType = recorder.mimeType || "video/webm";
+  const targetElapsedMs =
+    replayWindow?.clipEndSec && Number.isFinite(replayWindow.clipEndSec)
+      ? replayWindow.clipEndSec * 1000
+      : null;
+  const currentElapsedMs =
+    runtime.replay.startedAtMs !== null ? performance.now() - runtime.replay.startedAtMs : null;
+  runtime.replay.finalizing = true;
+
+  if (
+    targetElapsedMs !== null &&
+    currentElapsedMs !== null &&
+    currentElapsedMs < targetElapsedMs
+  ) {
+    await new Promise((resolve) => {
+      window.setTimeout(resolve, targetElapsedMs - currentElapsedMs);
+    });
+  }
+
+  await new Promise((resolve) => {
+    recorder.onstop = async () => {
+      runtime.replay.mediaRecorder = null;
+      runtime.replay.heatId = null;
+      runtime.replay.finalizing = false;
+      runtime.replay.chunks = [];
+      runtime.replay.startedAtMs = null;
+
+      const replayBlob = chunks.length ? new Blob(chunks, { type: mimeType }) : null;
+      if (replayBlob && replayBlob.size > 0) {
+        runtime.replay.latestHeatId = heatId;
+        await saveLatestReplay({
+          savedAt: new Date().toISOString(),
+          heatId,
+          heatLabel: labelHeat(heat),
+          stageLabel: heat.stageLabel,
+          finishSummary: formatLaneOrderForMessage(heat, heat.finishOrder),
+          clipStartSec: replayWindow?.clipStartSec ?? 0,
+          clipEndSec: replayWindow?.clipEndSec ?? null,
+          blob: replayBlob,
+        }).catch(() => {});
+        broadcastChannel?.postMessage({
+          type: "replay-updated",
+          at: Date.now(),
+          heatId,
+        });
+      }
+
+      if (runtime.replay.pendingWindow?.heatId === heatId) {
+        runtime.replay.pendingWindow = null;
+      }
+
+      syncReplayCapture();
+      resolve();
+    };
+
+    recorder.stop();
+  });
+}
+
+function armDetector() {
+  const currentHeat = getCurrentHeat();
+
+  if (!runtime.stream) {
+    renderDetectorReadout("Start the camera before arming auto detection.");
+    return;
+  }
+
+  if (!currentHeat) {
+    renderDetectorReadout("No race-ready heat is available.");
+    return;
+  }
+
+  clearDraft();
+  resetDetector(
+    `Watching ${labelHeat(currentHeat)}. All four lanes need to cross the finish band to capture complete order.`,
+  );
+  runtime.detector.armed = true;
+  runtime.detector.armedHeatId = currentHeat.id;
+  renderLaneScores();
+}
+
+function resetDetector(message) {
+  runtime.detector.armed = false;
+  runtime.detector.armedHeatId = null;
+  runtime.detector.baseline = null;
+  runtime.detector.hotFrames = Array(LANE_COUNT).fill(0);
+  runtime.detector.triggerTimes = Array(LANE_COUNT).fill(null);
+  runtime.detector.firstTriggerAt = null;
+  runtime.detector.lastScores = Array(LANE_COUNT).fill(0);
+  runtime.detector.finished = false;
+
+  if (message) {
+    elements.detectorReadout.textContent = message;
+  }
+
+  renderLaneScores();
+}
+
+function renderDetectorReadout(message) {
+  if (message) {
+    elements.detectorReadout.textContent = message;
+    return;
+  }
+
+  const parts = [
+    `Finish line ${Math.round(state.webcam.bandY * 100)}% down frame`,
+    `band height ${Math.round(state.webcam.bandHeight * 100)}%`,
+    `threshold ${state.webcam.threshold}`,
+    state.webcam.autoRecord ? "auto-record on" : "auto-record off",
+  ];
+
+  elements.detectorReadout.textContent = parts.join(" · ");
+}
+
+function startProcessingLoop() {
+  const tick = (now) => {
+    drawOverlay();
+    processVideoFrame(now);
+    runtime.rafId = window.requestAnimationFrame(tick);
+  };
+
+  runtime.rafId = window.requestAnimationFrame(tick);
+  window.addEventListener("resize", resizeOverlay);
+  elements.video.addEventListener("loadedmetadata", resizeOverlay);
+}
+
+function resizeOverlay() {
+  const width = elements.video.videoWidth || 1280;
+  const height = elements.video.videoHeight || 720;
+  elements.overlay.width = width;
+  elements.overlay.height = height;
+}
+
+function drawOverlay() {
+  const ctx = elements.overlay.getContext("2d");
+  const width = elements.overlay.width;
+  const height = elements.overlay.height;
+  ctx.clearRect(0, 0, width, height);
+
+  const bandTop = Math.floor(height * state.webcam.bandY);
+  const bandHeight = Math.max(10, Math.floor(height * state.webcam.bandHeight));
+  const laneWidth = width / LANE_COUNT;
+
+  ctx.strokeStyle = "rgba(255,255,255,0.95)";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(0, bandTop, width, bandHeight);
+
+  for (let lane = 0; lane < LANE_COUNT; lane += 1) {
+    const x = lane * laneWidth;
+    ctx.strokeStyle = laneColor(lane + 1);
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, bandTop, laneWidth, bandHeight);
+
+    ctx.fillStyle = "rgba(15, 23, 42, 0.62)";
+    ctx.fillRect(x + 8, bandTop + 8, 42, 28);
+    ctx.fillStyle = "white";
+    ctx.font = "bold 18px sans-serif";
+    ctx.fillText(String(lane + 1), x + 22, bandTop + 28);
+
+    if (runtime.detector.triggerTimes[lane]) {
+      ctx.fillStyle = "rgba(19, 117, 71, 0.24)";
+      ctx.fillRect(x, bandTop, laneWidth, bandHeight);
+    }
+  }
+}
+
+function processVideoFrame(now) {
+  if (!runtime.stream || elements.video.readyState < 2) {
+    return;
+  }
+
+  const sampleWidth = 240;
+  const sampleHeight = 135;
+  runtime.sampleCanvas.width = sampleWidth;
+  runtime.sampleCanvas.height = sampleHeight;
+  runtime.sampleContext.drawImage(elements.video, 0, 0, sampleWidth, sampleHeight);
+
+  const bandTop = Math.floor(sampleHeight * state.webcam.bandY);
+  const bandHeight = Math.max(6, Math.floor(sampleHeight * state.webcam.bandHeight));
+  const laneWidth = sampleWidth / LANE_COUNT;
+  const image = runtime.sampleContext.getImageData(0, bandTop, sampleWidth, bandHeight);
+  const { data } = image;
+  const pixelCount = sampleWidth * bandHeight;
+
+  if (!runtime.detector.baseline || runtime.detector.baseline.length !== pixelCount) {
+    runtime.detector.baseline = new Float32Array(pixelCount);
+    for (let pixelIndex = 0; pixelIndex < pixelCount; pixelIndex += 1) {
+      const dataIndex = pixelIndex * 4;
+      runtime.detector.baseline[pixelIndex] = grayscale(
+        data[dataIndex],
+        data[dataIndex + 1],
+        data[dataIndex + 2],
+      );
+    }
+    return;
+  }
+
+  const scores = Array(LANE_COUNT).fill(0);
+  const counts = Array(LANE_COUNT).fill(0);
+  const adaptAlpha = runtime.detector.armed && runtime.detector.firstTriggerAt ? 0.01 : 0.06;
+
+  for (let y = 0; y < bandHeight; y += 2) {
+    for (let x = 0; x < sampleWidth; x += 2) {
+      const pixelIndex = y * sampleWidth + x;
+      const dataIndex = pixelIndex * 4;
+      const laneIndex = Math.min(LANE_COUNT - 1, Math.floor(x / laneWidth));
+      const value = grayscale(data[dataIndex], data[dataIndex + 1], data[dataIndex + 2]);
+      const baselineValue = runtime.detector.baseline[pixelIndex];
+      const diff = Math.abs(value - baselineValue);
+
+      scores[laneIndex] += diff;
+      counts[laneIndex] += 1;
+      runtime.detector.baseline[pixelIndex] = baselineValue * (1 - adaptAlpha) + value * adaptAlpha;
+    }
+  }
+
+  runtime.detector.lastScores = scores.map((score, laneIndex) =>
+    counts[laneIndex] ? Number((score / counts[laneIndex]).toFixed(1)) : 0,
+  );
+
+  if (!runtime.detector.armed || runtime.detector.finished) {
+    renderLaneScores();
+    return;
+  }
+
+  const currentHeat = getCurrentHeat();
+  if (!currentHeat || currentHeat.id !== runtime.detector.armedHeatId) {
+    resetDetector("Heat changed before detection completed. Re-arm for the new current heat.");
+    return;
+  }
+
+  currentHeat.laneAssignments.forEach((entry, laneIndex) => {
+    const score = runtime.detector.lastScores[laneIndex];
+
+    if (score >= state.webcam.threshold) {
+      runtime.detector.hotFrames[laneIndex] += 1;
+    } else {
+      runtime.detector.hotFrames[laneIndex] = Math.max(0, runtime.detector.hotFrames[laneIndex] - 1);
+    }
+
+    if (runtime.detector.hotFrames[laneIndex] >= 2 && !runtime.detector.triggerTimes[laneIndex]) {
+      runtime.detector.triggerTimes[laneIndex] = now;
+      if (!runtime.detector.firstTriggerAt) {
+        runtime.detector.firstTriggerAt = now;
+      }
+    }
+  });
+
+  renderLaneScores();
+
+  if (!runtime.detector.firstTriggerAt) {
+    return;
+  }
+
+  const triggeredCount = runtime.detector.triggerTimes.filter(Boolean).length;
+  const requiredCount = currentHeat.laneAssignments.length;
+  const settleTimeReached = now - runtime.detector.firstTriggerAt > 180;
+  const timeoutReached = now - runtime.detector.firstTriggerAt > 1800;
+
+  if (!settleTimeReached) {
+    return;
+  }
+
+  if (triggeredCount === requiredCount) {
+    finalizeDetectedOrder(currentHeat);
+    return;
+  }
+
+  if (timeoutReached) {
+    resetDetector(`Only ${triggeredCount} of ${requiredCount} lanes triggered. Enter finish order manually for ${labelHeat(currentHeat)}.`);
+  }
+}
+
+function finalizeDetectedOrder(heat) {
+  const finishOrder = runtime.detector.triggerTimes
+    .map((time, index) => ({ lane: index + 1, time }))
+    .filter((entry) => entry.time !== null)
+    .sort((left, right) => left.time - right.time)
+    .map((entry) => entry.lane);
+
+  runtime.detector.finished = true;
+  runtime.replay.pendingWindow = getReplayWindowForHeat(heat.id);
+
+  if (state.webcam.autoRecord) {
+    recordHeatResult(heat.id, finishOrder, "camera");
+    resetDetector(`${labelHeat(heat)} detected and auto-recorded: ${formatLaneOrderForMessage(heat, finishOrder)}.`);
+    return;
+  }
+
+  setDraftOrder(heat.id, finishOrder);
+  resetDetector(`${labelHeat(heat)} detected: ${formatLaneOrderForMessage(heat, finishOrder)}. Review and record when ready.`);
+  render();
+}
+
+function formatLaneOrderForMessage(heat, finishOrder) {
+  return finishOrder
+    .map((lane, index) => {
+      const participantId = heat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+      return `${ordinal(index + 1)} ${describeParticipant(participantId)}`;
+    })
+    .join(" · ");
+}
+
+function renderLaneScores() {
+  const currentHeat = getCurrentHeat();
+
+  elements.laneScores.innerHTML = Array.from({ length: LANE_COUNT }, (_, index) => {
+    const lane = index + 1;
+    const participantId = currentHeat?.laneAssignments[index]?.participantId || null;
+    const label = participantId ? describeParticipant(participantId) : "No racer";
+    const score = runtime.detector.lastScores[index] || 0;
+    const stateLabel = runtime.detector.triggerTimes[index]
+      ? "hit"
+      : runtime.detector.armed
+        ? "watching"
+        : "idle";
+
+    return `
+      <div class="score-chip">
+        <div class="lane-marker lane-${lane}">${lane}</div>
+        <div>
+          <strong>${escapeHtml(label)}</strong>
+          <span>${participantId ? "Current heat" : "Open lane"}</span>
+        </div>
+        <div class="score-value">${score.toFixed(1)}</div>
+        <div class="score-state">${stateLabel}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+function grayscale(red, green, blue) {
+  return red * 0.299 + green * 0.587 + blue * 0.114;
+}
+
+function formatTimestamp(value) {
+  const date = new Date(value);
+  return date.toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function laneColor(lane) {
+  const colors = {
+    1: "rgba(216, 76, 63, 0.95)",
+    2: "rgba(228, 169, 43, 0.95)",
+    3: "rgba(47, 143, 131, 0.95)",
+    4: "rgba(55, 96, 191, 0.95)",
+  };
+  return colors[lane];
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}

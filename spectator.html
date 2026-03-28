@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KubKar Spectator Screen</title>
+    <link rel="stylesheet" href="./spectator.css" />
+  </head>
+  <body>
+    <main class="spectator-shell">
+      <header class="spectator-hero">
+        <div>
+          <p class="eyebrow">Kub Kar Spectator View</p>
+          <h1>Live standings and finish recap</h1>
+        </div>
+        <div id="spectator-status" class="status-pill">Waiting for race control</div>
+      </header>
+
+      <section class="headline-grid">
+        <article class="headline-card">
+          <p class="card-kicker">Now Racing</p>
+          <div id="current-heat" class="headline-body empty-copy">Waiting for the next heat.</div>
+        </article>
+        <article class="headline-card">
+          <p class="card-kicker">Up Next</p>
+          <div id="next-heat" class="headline-body empty-copy">The next matchup will appear here.</div>
+        </article>
+      </section>
+
+      <section class="main-grid">
+        <article class="spectator-panel">
+          <div class="panel-header">
+            <div>
+              <p class="card-kicker">Current Scoring</p>
+              <h2 id="standings-title">Standings</h2>
+            </div>
+            <div id="stage-summary" class="mini-meta"></div>
+          </div>
+          <div id="standings-board" class="standings-board empty-copy">
+            Generate the tournament schedule on the operator screen to start the event.
+          </div>
+        </article>
+
+        <article class="spectator-panel recap-panel">
+          <div class="panel-header">
+            <div>
+              <p class="card-kicker">Finish Recap</p>
+              <h2 id="replay-title">Latest Heat</h2>
+            </div>
+            <div id="replay-meta" class="mini-meta"></div>
+          </div>
+          <div id="replay-shell" class="replay-shell empty-copy">
+            A replay clip will appear here after the first recorded heat with an active camera feed.
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <script type="module" src="./spectator.js"></script>
+  </body>
+</html>

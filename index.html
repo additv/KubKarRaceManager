@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KubKar Race Control</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Kub Kar Race Control</p>
+          <h1>Run a four-lane derby without paper brackets.</h1>
+          <p class="hero-copy">
+            Register racers, run a four-round preliminary with lane-balanced
+            scoring, cut to a top-8 final, let the webcam capture finish order,
+            and rerun a bad heat when needed.
+          </p>
+          <div class="hero-actions">
+            <button id="open-spectator" class="secondary-button">Open Spectator Screen</button>
+          </div>
+        </div>
+        <div class="hero-stats" id="hero-stats"></div>
+      </header>
+
+      <main class="layout">
+        <section class="panel panel-participants">
+          <div class="panel-heading">
+            <div>
+              <p class="panel-kicker">1. Registration</p>
+              <h2>Participants</h2>
+            </div>
+            <button id="reset-event" class="ghost-button">Reset Event</button>
+          </div>
+
+          <form id="participant-form" class="stack-form">
+            <label>
+              <span>Driver name</span>
+              <input id="participant-name" name="name" type="text" maxlength="60" required />
+            </label>
+            <label>
+              <span>Car name</span>
+              <input id="participant-car" name="car" type="text" maxlength="60" />
+            </label>
+            <button type="submit" class="primary-button">Add Participant</button>
+          </form>
+
+          <form id="bulk-form" class="stack-form">
+            <label>
+              <span>Bulk add</span>
+              <textarea
+                id="bulk-input"
+                rows="6"
+                placeholder="One racer per line. Use: Driver Name, Car Name"
+              ></textarea>
+            </label>
+            <button type="submit" class="secondary-button">Import List</button>
+          </form>
+
+          <div class="participant-toolbar">
+            <label class="toggle">
+              <input id="shuffle-order" type="checkbox" />
+              <span>Shuffle entry order before scheduling</span>
+            </label>
+            <button id="generate-event" class="primary-button">Generate Heats</button>
+          </div>
+
+          <div id="participant-list" class="participant-list empty-state">
+            Add racers to build the event.
+          </div>
+        </section>
+
+        <section class="panel panel-current">
+          <div class="panel-heading">
+            <div>
+              <p class="panel-kicker">2. Race Desk</p>
+              <h2>Current Heat</h2>
+            </div>
+            <button id="undo-button" class="ghost-button">Undo Last Change</button>
+          </div>
+
+          <div id="current-heat-card" class="current-heat-card empty-state">
+            Generate heats to start the event.
+          </div>
+        </section>
+
+        <section class="panel panel-camera">
+          <div class="panel-heading">
+            <div>
+              <p class="panel-kicker">3. Finish Camera</p>
+              <h2>Webcam Finish Detection</h2>
+            </div>
+            <div id="camera-status" class="pill neutral">Camera offline</div>
+          </div>
+
+          <div class="camera-stage">
+            <div class="video-frame">
+              <video id="camera-feed" autoplay muted playsinline></video>
+              <canvas id="overlay-canvas"></canvas>
+            </div>
+            <div class="camera-controls">
+              <div class="button-row">
+                <button id="start-camera" class="secondary-button">Start Camera</button>
+                <button id="stop-camera" class="ghost-button">Stop Camera</button>
+                <button id="arm-detector" class="primary-button">Arm Auto Detect</button>
+              </div>
+
+              <label class="toggle">
+                <input id="auto-record" type="checkbox" checked />
+                <span>Automatically record detected winner</span>
+              </label>
+
+              <label>
+                <span>Finish line position</span>
+                <input id="band-y" type="range" min="0.15" max="0.92" step="0.01" value="0.74" />
+              </label>
+
+              <label>
+                <span>Finish line height</span>
+                <input id="band-height" type="range" min="0.04" max="0.3" step="0.01" value="0.12" />
+              </label>
+
+              <label>
+                <span>Motion threshold</span>
+                <input id="threshold" type="range" min="6" max="50" step="1" value="18" />
+              </label>
+
+              <div id="detector-readout" class="detector-readout">
+                Start the camera, align the finish line band, then arm detection to capture finish order.
+              </div>
+
+              <div id="lane-scores" class="lane-scores"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel panel-rounds">
+          <div class="panel-heading">
+            <div>
+              <p class="panel-kicker">4. Bracket</p>
+              <h2>Schedule and Standings</h2>
+            </div>
+          </div>
+
+          <div id="rounds-board" class="rounds-board empty-state">
+            The preliminary and final schedule will appear here after generation.
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
