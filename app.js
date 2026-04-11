@@ -12,6 +12,10 @@ const initialState = () => ({
   participants: [],
   tournament: null,
   history: [],
+  ui: {
+    activeTab: "registration",
+    showCameraSettings: true,
+  },
   settings: {
     shuffleOnGenerate: false,
   },
@@ -37,6 +41,10 @@ const runtime = {
   rafId: null,
   sampleCanvas: document.createElement("canvas"),
   sampleContext: null,
+  rerunConfirm: {
+    heatId: null,
+    returnFocus: null,
+  },
   replay: {
     mediaRecorder: null,
     heatId: null,
@@ -76,20 +84,31 @@ const elements = {
   participantList: document.querySelector("#participant-list"),
   generateEvent: document.querySelector("#generate-event"),
   shuffleOrder: document.querySelector("#shuffle-order"),
+  raceControlTab: document.querySelector("#tab-race-control"),
+  registrationTab: document.querySelector("#tab-registration"),
+  raceControlView: document.querySelector("#race-control-view"),
+  registrationView: document.querySelector("#registration-view"),
   openSpectator: document.querySelector("#open-spectator"),
   resetEvent: document.querySelector("#reset-event"),
   currentHeatCard: document.querySelector("#current-heat-card"),
   advanceSpectator: document.querySelector("#advance-spectator"),
   undoButton: document.querySelector("#undo-button"),
+  rerunButton: document.querySelector("#rerun-button"),
+  rerunConfirmModal: document.querySelector("#rerun-confirm-modal"),
+  rerunConfirmMessage: document.querySelector("#rerun-confirm-message"),
+  rerunConfirmCancel: document.querySelector("#rerun-confirm-cancel"),
+  rerunConfirmSubmit: document.querySelector("#rerun-confirm-submit"),
   roundsBoard: document.querySelector("#rounds-board"),
   cameraStatus: document.querySelector("#camera-status"),
+  raceReadyBanner: document.querySelector("#race-ready-banner"),
   detectorReadout: document.querySelector("#detector-readout"),
   laneScores: document.querySelector("#lane-scores"),
   video: document.querySelector("#camera-feed"),
   overlay: document.querySelector("#overlay-canvas"),
   startCamera: document.querySelector("#start-camera"),
-  stopCamera: document.querySelector("#stop-camera"),
   armDetector: document.querySelector("#arm-detector"),
+  toggleCameraSettings: document.querySelector("#toggle-camera-settings"),
+  cameraSettings: document.querySelector("#camera-settings"),
   bandY: document.querySelector("#band-y"),
   bandHeight: document.querySelector("#band-height"),
   bandWidth: document.querySelector("#band-width"),
@@ -192,10 +211,31 @@ function bindEvents() {
     mutateState("Generated tournament schedule", () => {
       state.settings.shuffleOnGenerate = elements.shuffleOrder.checked;
       state.tournament = buildTournament(state.participants, state.settings.shuffleOnGenerate);
+      state.ui.activeTab = "race-control";
       state.presentation.mode = "live";
       state.presentation.resultHeatId = null;
     });
     clearReplayStorage();
+  });
+
+  elements.raceControlTab?.addEventListener("click", () => {
+    if (state.ui.activeTab === "race-control") {
+      return;
+    }
+
+    state.ui.activeTab = "race-control";
+    persistState();
+    render();
+  });
+
+  elements.registrationTab?.addEventListener("click", () => {
+    if (state.ui.activeTab === "registration") {
+      return;
+    }
+
+    state.ui.activeTab = "registration";
+    persistState();
+    render();
   });
 
   elements.openSpectator?.addEventListener("click", openSpectatorScreen);
@@ -207,6 +247,7 @@ function bindEvents() {
     }
 
     state = initialState();
+    state.ui.activeTab = "registration";
     resetDetector("Event reset.");
     clearDraft();
     persistState();
@@ -227,6 +268,27 @@ function bindEvents() {
   });
 
   elements.undoButton.addEventListener("click", undoLastChange);
+  elements.rerunButton?.addEventListener("click", () => {
+    const heatId = elements.rerunButton?.dataset.clearHeat;
+    if (!heatId) {
+      return;
+    }
+
+    openRerunConfirm(heatId);
+  });
+  elements.rerunConfirmCancel?.addEventListener("click", () => closeRerunConfirm());
+  elements.rerunConfirmSubmit?.addEventListener("click", confirmRerunHeat);
+  elements.rerunConfirmModal?.addEventListener("click", (event) => {
+    if (event.target === elements.rerunConfirmModal) {
+      closeRerunConfirm();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && elements.rerunConfirmModal && !elements.rerunConfirmModal.hidden) {
+      event.preventDefault();
+      closeRerunConfirm();
+    }
+  });
 
   elements.currentHeatCard.addEventListener("click", (event) => {
     const addPlacement = event.target.closest("[data-add-placement]");
@@ -268,9 +330,13 @@ function bindEvents() {
     clearHeatResult(clearButton.dataset.clearHeat, true);
   });
 
-  elements.startCamera.addEventListener("click", startCamera);
-  elements.stopCamera.addEventListener("click", stopCamera);
+  elements.startCamera.addEventListener("click", toggleCamera);
   elements.armDetector.addEventListener("click", armDetector);
+  elements.toggleCameraSettings?.addEventListener("click", () => {
+    state.ui.showCameraSettings = !state.ui.showCameraSettings;
+    persistState();
+    renderCameraSettings();
+  });
 
   elements.bandY.addEventListener("input", () => {
     state.webcam.bandY = Number(elements.bandY.value);
@@ -320,9 +386,11 @@ function loadState() {
     }
 
     const parsed = JSON.parse(raw);
+    const defaultTab = parsed.tournament ? "race-control" : "registration";
     return {
       ...initialState(),
       ...parsed,
+      ui: { activeTab: defaultTab, ...(parsed.ui || {}) },
       settings: { ...initialState().settings, ...(parsed.settings || {}) },
       presentation: { ...initialState().presentation, ...(parsed.presentation || {}) },
       webcam: { ...initialState().webcam, ...(parsed.webcam || {}) },
@@ -345,6 +413,7 @@ function mutateState(label, updater) {
     snapshot: JSON.stringify({
       participants: state.participants,
       tournament: state.tournament,
+      ui: state.ui,
       settings: state.settings,
       presentation: state.presentation,
       webcam: state.webcam,
@@ -372,6 +441,7 @@ function undoLastChange() {
   const restored = JSON.parse(previous.snapshot);
   state.participants = restored.participants || [];
   state.tournament = restored.tournament || null;
+  state.ui = { ...state.ui, ...(restored.ui || {}) };
   state.settings = { ...state.settings, ...(restored.settings || {}) };
   state.presentation = { ...state.presentation, ...(restored.presentation || {}) };
   state.webcam = { ...state.webcam, ...(restored.webcam || {}) };
@@ -781,6 +851,10 @@ function getParticipantById(participantId) {
   return state.participants.find((participant) => participant.id === participantId) || null;
 }
 
+function getHeatById(heatId) {
+  return getHeatContextById(heatId)?.heat || null;
+}
+
 function getCurrentHeat() {
   if (!state.tournament) {
     return null;
@@ -963,16 +1037,47 @@ function ordinal(position) {
 }
 
 function render() {
+  renderTabs();
   renderHeroStats();
   renderParticipants();
   renderCurrentHeat();
   renderStages();
+  renderCameraSettings();
   renderDetectorReadout();
   renderLaneScores();
   renderPresentationControls();
   updateCameraStatus();
   syncReplayCapture();
   syncSpectatorStream();
+}
+
+function renderCameraSettings() {
+  if (!elements.cameraSettings || !elements.toggleCameraSettings) {
+    return;
+  }
+
+  const isVisible = state.ui.showCameraSettings !== false;
+  elements.cameraSettings.hidden = !isVisible;
+  elements.toggleCameraSettings.textContent = isVisible ? "Hide Settings" : "Show Settings";
+  elements.toggleCameraSettings.setAttribute("aria-expanded", String(isVisible));
+}
+
+function renderTabs() {
+  const activeTab = state.ui.activeTab === "registration" ? "registration" : "race-control";
+  const isRaceControl = activeTab === "race-control";
+
+  elements.raceControlTab?.classList.toggle("is-active", isRaceControl);
+  elements.registrationTab?.classList.toggle("is-active", !isRaceControl);
+  elements.raceControlTab?.setAttribute("aria-selected", String(isRaceControl));
+  elements.registrationTab?.setAttribute("aria-selected", String(!isRaceControl));
+
+  if (elements.raceControlView) {
+    elements.raceControlView.hidden = !isRaceControl;
+  }
+
+  if (elements.registrationView) {
+    elements.registrationView.hidden = isRaceControl;
+  }
 }
 
 function renderPresentationControls() {
@@ -982,7 +1087,7 @@ function renderPresentationControls() {
 
   const showingResult = state.presentation.mode === "result" && Boolean(state.presentation.resultHeatId);
   elements.advanceSpectator.disabled = !showingResult;
-  elements.advanceSpectator.textContent = showingResult ? "Move To Next Heat" : "Spectator Live";
+  elements.advanceSpectator.textContent = showingResult ? "Next Heat" : "Spectator Live";
 }
 
 function renderHeroStats() {
@@ -994,24 +1099,28 @@ function renderHeroStats() {
   const finalTotal = finalStage?.heats.length || 0;
   const championId = getChampion();
   const currentHeat = getCurrentHeat();
+  const showPreliminaryProgress = prelimTotal > 0 && prelimDone < prelimTotal;
+  const progressLine =
+    prelimTotal === 0
+      ? "No heats generated"
+      : showPreliminaryProgress
+        ? `${prelimDone}/${prelimTotal} preliminary heats complete`
+        : finalTotal
+          ? `${finalDone}/${finalTotal} final heats complete`
+          : "Final heats locked";
+  const statusLine = championId
+    ? `${describeParticipant(championId)} champion`
+    : currentHeat
+      ? labelHeat(currentHeat)
+      : "Ready · awaiting setup";
 
   elements.heroStats.innerHTML = `
     <div class="hero-stats-grid">
-      <div class="stat-card">
-        <strong>${state.participants.length}</strong>
-        <span>registered racers</span>
+      <div class="stat-card stat-card-line">
+        <strong title="${escapeHtml(progressLine)}">${escapeHtml(progressLine)}</strong>
       </div>
-      <div class="stat-card">
-        <strong>${prelimTotal ? `${prelimDone}/${prelimTotal}` : "0"}</strong>
-        <span>preliminary heats complete</span>
-      </div>
-      <div class="stat-card">
-        <strong>${finalTotal ? `${finalDone}/${finalTotal}` : "Locked"}</strong>
-        <span>final heats complete</span>
-      </div>
-      <div class="stat-card">
-        <strong>${championId ? escapeHtml(describeParticipant(championId)) : currentHeat ? "Live" : "Ready"}</strong>
-        <span>${championId ? "champion" : currentHeat ? labelHeat(currentHeat) : "awaiting setup"}</span>
+      <div class="stat-card stat-card-line">
+        <strong title="${escapeHtml(statusLine)}">${escapeHtml(statusLine)}</strong>
       </div>
     </div>
   `;
@@ -1048,16 +1157,23 @@ function renderParticipants() {
 }
 
 function renderCurrentHeat() {
+  setCurrentHeatActions();
   const championId = getChampion();
+  const resultHeat =
+    state.presentation.mode === "result" && state.presentation.resultHeatId
+      ? getHeatById(state.presentation.resultHeatId)
+      : null;
   const currentHeat = getCurrentHeat();
 
   if (!state.tournament) {
+    setCurrentHeatActions();
     elements.currentHeatCard.className = "current-heat-card empty-state";
     elements.currentHeatCard.textContent = "Generate the tournament schedule to start racing.";
     return;
   }
 
   if (championId) {
+    setCurrentHeatActions();
     const champion = getParticipantById(championId);
     elements.currentHeatCard.className = "current-heat-card";
     elements.currentHeatCard.innerHTML = `
@@ -1076,7 +1192,48 @@ function renderCurrentHeat() {
     return;
   }
 
+  if (resultHeat && isHeatComplete(resultHeat)) {
+    setCurrentHeatActions({ rerunHeatId: resultHeat.id, showArmDetector: false });
+    elements.currentHeatCard.className = "current-heat-card";
+    elements.currentHeatCard.innerHTML = `
+      <div class="current-heat-result">
+        <div class="current-heat-header">
+          <div>
+            <p class="panel-kicker">Recorded Result</p>
+            <h3>${labelHeat(resultHeat)}</h3>
+          </div>
+          <div class="pill good">${escapeHtml(resultHeat.resultMode || "recorded")}</div>
+        </div>
+        <div class="lane-list">
+          ${renderCurrentHeatLaneEntries(resultHeat, {
+            placementMap: new Map(resultHeat.finishOrder.map((lane, index) => [lane, index + 1])),
+          })}
+        </div>
+      </div>
+      <div class="current-heat-subcard">
+        <div class="compact-heat-header">
+          <div>
+            <p class="panel-kicker">Next Heat</p>
+            <h4>${currentHeat ? labelHeat(currentHeat) : "No heat on deck"}</h4>
+          </div>
+          <div class="pill neutral">${currentHeat ? "Up next" : "Waiting"}</div>
+        </div>
+        ${
+          currentHeat
+            ? `
+              <div class="lane-list compact-lane-list">
+                ${renderCurrentHeatLaneEntries(currentHeat, { compact: true })}
+              </div>
+            `
+            : '<div class="detector-readout compact-empty-copy">All available heats are complete.</div>'
+        }
+      </div>
+    `;
+    return;
+  }
+
   if (!currentHeat) {
+    setCurrentHeatActions();
     elements.currentHeatCard.className = "current-heat-card empty-state";
     elements.currentHeatCard.textContent = "All available heats are complete.";
     return;
@@ -1086,54 +1243,24 @@ function renderCurrentHeat() {
   const placementMap = new Map(draft.finishOrder.map((lane, index) => [lane, index + 1]));
   const nextPlacement = draft.finishOrder.length + 1;
   const maxPlacement = currentHeat.laneAssignments.length;
-  const finishOrderSummary = draft.finishOrder.length
-    ? draft.finishOrder
-        .map((lane, index) => {
-          const participantId = getLaneAssignment(currentHeat, lane)?.participantId;
-          return `<span class="placement-chip">${ordinal(index + 1)} · ${escapeHtml(describeParticipant(participantId))}</span>`;
-        })
-        .join("")
-    : `<span class="subtle">Choose finish order from 1st through ${ordinal(maxPlacement)}.</span>`;
+  const finishOrderSummary = renderFinishOrderSummary(currentHeat, draft.finishOrder);
+  setCurrentHeatActions({ showArmDetector: true });
 
   elements.currentHeatCard.className = "current-heat-card";
   elements.currentHeatCard.innerHTML = `
     <div class="current-heat-header">
       <div>
-        <p class="panel-kicker">${escapeHtml(currentHeat.stageLabel)} Stage</p>
+        <p class="panel-kicker">Current Heat</p>
         <h3>${labelHeat(currentHeat)}</h3>
-        <p class="subtle">Points: 1st = 4, 2nd = 3, 3rd = 2, 4th = 1</p>
       </div>
-      <div class="pill neutral">${escapeHtml(`Mark ${ordinal(Math.min(nextPlacement, maxPlacement))}`)}</div>
     </div>
     <div class="lane-list">
-      ${currentHeat.laneAssignments
-        .map((entry) => {
-          const participant = getParticipantById(entry.participantId);
-          const placement = placementMap.get(entry.lane);
-          return `
-            <div class="lane-entry">
-              <div class="lane-marker lane-${entry.lane}">${entry.lane}</div>
-              <div>
-                <strong>${escapeHtml(participant?.name || `Lane ${entry.lane}`)}</strong>
-                <span>${escapeHtml(participant?.carName || "No car name")}</span>
-              </div>
-              ${
-                placement
-                  ? `<div class="pill good">${ordinal(placement)}</div>`
-                  : `
-                    <button
-                      class="lane-action lane-${entry.lane}"
-                      data-heat-id="${currentHeat.id}"
-                      data-add-placement="${entry.lane}"
-                    >
-                      Mark ${ordinal(nextPlacement)}
-                    </button>
-                  `
-              }
-            </div>
-          `;
-        })
-        .join("")}
+      ${renderCurrentHeatLaneEntries(currentHeat, {
+        heatId: currentHeat.id,
+        nextPlacement,
+        placementMap,
+        interactive: true,
+      })}
     </div>
     <div class="placement-strip">${finishOrderSummary}</div>
     <div class="button-row">
@@ -1146,6 +1273,125 @@ function renderCurrentHeat() {
       </button>
     </div>
   `;
+}
+
+function setCurrentHeatActions({ rerunHeatId = null, showArmDetector = false } = {}) {
+  if (!rerunHeatId || (runtime.rerunConfirm.heatId && runtime.rerunConfirm.heatId !== rerunHeatId)) {
+    closeRerunConfirm({ restoreFocus: false });
+  }
+
+  if (elements.rerunButton) {
+    if (rerunHeatId) {
+      elements.rerunButton.hidden = false;
+      elements.rerunButton.disabled = false;
+      elements.rerunButton.dataset.clearHeat = rerunHeatId;
+    } else {
+      elements.rerunButton.hidden = true;
+      elements.rerunButton.disabled = true;
+      delete elements.rerunButton.dataset.clearHeat;
+    }
+  }
+
+  if (elements.armDetector) {
+    elements.armDetector.hidden = !showArmDetector;
+    elements.armDetector.disabled = !showArmDetector;
+  }
+}
+
+function openRerunConfirm(heatId) {
+  if (!elements.rerunConfirmModal || !elements.rerunConfirmSubmit || !elements.rerunConfirmMessage) {
+    clearHeatResult(heatId, true);
+    return;
+  }
+
+  const heat = getHeatById(heatId);
+  runtime.rerunConfirm.heatId = heatId;
+  runtime.rerunConfirm.returnFocus =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const heatLabel = heat ? labelHeat(heat) : "this heat";
+  elements.rerunConfirmMessage.textContent = `Clear recorded result for ${heatLabel}? This will reopen it for rerun.`;
+  elements.rerunConfirmSubmit.dataset.heatId = heatId;
+  elements.rerunConfirmModal.hidden = false;
+  elements.rerunConfirmSubmit.focus();
+}
+
+function closeRerunConfirm({ restoreFocus = true } = {}) {
+  if (!elements.rerunConfirmModal) {
+    return;
+  }
+
+  const returnFocus = runtime.rerunConfirm.returnFocus;
+  runtime.rerunConfirm.heatId = null;
+  runtime.rerunConfirm.returnFocus = null;
+  if (elements.rerunConfirmSubmit) {
+    delete elements.rerunConfirmSubmit.dataset.heatId;
+  }
+  elements.rerunConfirmModal.hidden = true;
+
+  if (restoreFocus && returnFocus instanceof HTMLElement && document.contains(returnFocus)) {
+    returnFocus.focus();
+  }
+}
+
+function confirmRerunHeat() {
+  const heatId = runtime.rerunConfirm.heatId || elements.rerunConfirmSubmit?.dataset.heatId;
+  if (!heatId) {
+    closeRerunConfirm();
+    return;
+  }
+
+  closeRerunConfirm({ restoreFocus: false });
+  clearHeatResult(heatId, true);
+}
+
+function renderCurrentHeatLaneEntries(
+  heat,
+  { heatId = null, nextPlacement = null, placementMap = new Map(), interactive = false, compact = false } = {},
+) {
+  return heat.laneAssignments
+    .map((entry) => {
+      const participant = getParticipantById(entry.participantId);
+      const placement = placementMap.get(entry.lane);
+
+      return `
+        <div class="lane-entry${compact ? " compact" : ""}">
+          <div class="lane-marker lane-${entry.lane}">${entry.lane}</div>
+          <div class="lane-entry-copy">
+            <strong>${escapeHtml(participant?.name || `Lane ${entry.lane}`)}</strong>
+            <span>${escapeHtml(participant?.carName || "No car name")}</span>
+          </div>
+          ${
+            placement
+              ? `<div class="pill good">${ordinal(placement)}</div>`
+              : interactive
+                ? `
+                  <button
+                    class="lane-action lane-${entry.lane}"
+                    data-heat-id="${heatId}"
+                    data-add-placement="${entry.lane}"
+                  >
+                    Mark ${ordinal(nextPlacement)}
+                  </button>
+                `
+                : ""
+          }
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderFinishOrderSummary(heat, finishOrder = heat.finishOrder) {
+  if (!finishOrder.length) {
+    return `<span class="subtle">Choose finish order from 1st through ${ordinal(heat.laneAssignments.length)}.</span>`;
+  }
+
+  return finishOrder
+    .map((lane, index) => {
+      const participantId = getLaneAssignment(heat, lane)?.participantId;
+      return `<span class="placement-chip">${ordinal(index + 1)} · ${escapeHtml(describeParticipant(participantId))}</span>`;
+    })
+    .join("");
 }
 
 function renderStages() {
@@ -1347,6 +1593,15 @@ async function startCamera() {
   }
 }
 
+function toggleCamera() {
+  if (runtime.stream) {
+    stopCamera();
+    return;
+  }
+
+  void startCamera();
+}
+
 function stopCamera() {
   if (!runtime.stream) {
     return;
@@ -1363,9 +1618,55 @@ function stopCamera() {
 }
 
 function updateCameraStatus(forcedText) {
-  const text = forcedText || (runtime.stream ? "Camera live" : "Camera offline");
+  const currentHeat = getCurrentHeat();
+  const detectorReady =
+    runtime.detector.armed && currentHeat && runtime.detector.armedHeatId === currentHeat.id;
+  const needsRearm =
+    runtime.detector.armed && runtime.detector.armedHeatId && currentHeat?.id !== runtime.detector.armedHeatId;
+
+  const text =
+    forcedText ||
+    (detectorReady
+      ? "Camera armed"
+      : needsRearm
+        ? "Re-arm required"
+        : runtime.stream
+          ? "Camera live"
+          : "Camera offline");
+  const tone = detectorReady ? "ready" : needsRearm ? "warn" : runtime.stream ? "good" : "neutral";
+
   elements.cameraStatus.textContent = text;
-  elements.cameraStatus.className = `pill ${runtime.stream ? "good" : "neutral"}`;
+  elements.cameraStatus.className = `pill ${tone}`;
+  if (elements.startCamera) {
+    elements.startCamera.textContent = runtime.stream ? "Stop Camera" : "Start Camera";
+  }
+
+  if (elements.raceReadyBanner) {
+    let bannerText = "Camera offline. Start the camera to prepare the next heat.";
+    let bannerTone = "neutral";
+
+    if (needsRearm && currentHeat) {
+      bannerText = `${labelHeat(currentHeat)} is loaded. Re-arm the camera before the next race.`;
+      bannerTone = "warn";
+    } else if (detectorReady && currentHeat) {
+      bannerText = `${labelHeat(currentHeat)} is armed. Ready to race.`;
+      bannerTone = "ready";
+    } else if (runtime.stream && currentHeat) {
+      bannerText = `${labelHeat(currentHeat)} is staged. Arm auto detect when the racers are set.`;
+      bannerTone = "neutral";
+    } else if (runtime.stream) {
+      bannerText = "Camera live. Load the next heat to arm finish detection.";
+      bannerTone = "neutral";
+    }
+
+    elements.raceReadyBanner.textContent = bannerText;
+    elements.raceReadyBanner.className = `readiness-banner ${bannerTone}`;
+  }
+
+  if (elements.armDetector) {
+    elements.armDetector.textContent = detectorReady ? "Camera Armed" : "Ready...";
+    elements.armDetector.classList.toggle("is-armed", Boolean(detectorReady));
+  }
 }
 
 function startSpectatorSync() {
@@ -1592,11 +1893,12 @@ function armDetector() {
 
   clearDraft();
   resetDetector(
-    `Watching ${labelHeat(currentHeat)}. ${currentHeat.laneAssignments.length} active lanes need to cross the finish band to capture complete order.`,
+    `Watching ${labelHeat(currentHeat)}. Camera armed and ready to race. ${currentHeat.laneAssignments.length} active lanes need to cross the finish band to capture complete order.`,
   );
   runtime.detector.armed = true;
   runtime.detector.armedHeatId = currentHeat.id;
   renderLaneScores();
+  updateCameraStatus();
 }
 
 function resetDetector(message) {
@@ -1614,6 +1916,7 @@ function resetDetector(message) {
   }
 
   renderLaneScores();
+  updateCameraStatus();
 }
 
 function renderDetectorReadout(message) {

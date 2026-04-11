@@ -330,14 +330,15 @@ function renderLaneRows(heat, state, compact, placementMap = null) {
     .map((entry) => {
       const participant = getParticipantById(state, entry.participantId);
       const placement = placementMap?.get(entry.participantId) || null;
+      const rowClass = compact ? "next-row" : "lane-row";
       return `
-        <div class="${compact ? "next-row" : "lane-row"}">
+        <div class="${rowClass}${placement ? " has-placement" : ""}">
           <div class="lane-pill lane-${entry.lane}">Lane ${entry.lane}</div>
           <div class="name-copy">
             <strong>${escapeHtml(participant?.name || "Unknown racer")}</strong>
             <span>${escapeHtml(participant?.carName || "No car name")}</span>
-            ${placement ? `<div class="result-badge">${escapeHtml(placement.place)} · ${placement.points} pts</div>` : ""}
           </div>
+          ${placement ? `<div class="place-pill ${placeClass(placement.place)}">${escapeHtml(placement.place)}</div>` : ""}
         </div>
       `;
     })
@@ -350,7 +351,7 @@ function renderRankingRows(state, rows, placementMap) {
       const participant = getParticipantById(state, row.participantId);
       const placement = placementMap?.get(row.participantId) || null;
       return `
-        <div class="ranking-row">
+        <div class="ranking-row${placement ? " has-placement" : ""}">
           <div class="rank-pill">#${row.rank}</div>
           <div class="ranking-copy">
             <strong>${escapeHtml(participant?.name || "Unknown racer")}</strong>

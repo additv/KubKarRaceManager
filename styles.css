@@ -29,10 +29,51 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   min-height: 100vh;
   color: var(--ink);
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(31, 36, 48, 0.36);
+}
+
+.modal-card {
+  width: min(100%, 460px);
+  display: grid;
+  gap: 0.85rem;
+  padding: 1rem;
+  border-radius: 18px;
+  border: 1px solid var(--panel-border);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.modal-card h3,
+.modal-card p {
+  margin: 0;
+}
+
+.modal-card p {
+  color: var(--muted);
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.65rem;
+  flex-wrap: wrap;
 }
 
 button,
@@ -86,10 +127,6 @@ label span {
 }
 
 .hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1.7fr) minmax(260px, 0.9fr);
-  gap: 1.2rem;
-  align-items: end;
   margin-bottom: 1.6rem;
 }
 
@@ -106,7 +143,6 @@ label span {
   margin: 0;
   font-size: clamp(2.4rem, 5vw, 4.5rem);
   line-height: 0.92;
-  max-width: 12ch;
 }
 
 .hero-copy {
@@ -117,18 +153,54 @@ label span {
 }
 
 .hero-actions {
-  margin-top: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: flex-start;
+}
+
+.view-tabs {
+  display: inline-flex;
+  gap: 0.45rem;
+  padding: 0;
+  border-radius: 999px;
+  background: rgba(255, 249, 239, 0.45);
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--panel-border);
+  backdrop-filter: none;
+}
+
+.view-tab {
+  border-radius: 999px;
+  padding: 0.62rem 1rem;
+  font-weight: 800;
+  color: var(--muted);
+  background: transparent;
+}
+
+.hero-actions > .secondary-button,
+.hero-actions > .ghost-button {
+  padding: 0.62rem 1rem;
+  font-size: 0.92rem;
+}
+
+.view-tab.is-active {
+  color: white;
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-strong) 100%);
+  box-shadow: 0 12px 22px rgba(143, 45, 35, 0.24);
 }
 
 .hero-stats {
-  display: grid;
-  gap: 0.8rem;
+  display: flex;
+  flex: 1 1 520px;
+  min-width: min(100%, 520px);
 }
 
 .hero-stats-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.8rem;
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 0.75rem;
 }
 
 .stat-card,
@@ -141,13 +213,29 @@ label span {
 
 .stat-card {
   border-radius: 18px;
-  padding: 1rem;
+  flex: 1 1 150px;
+  min-width: 150px;
+  padding: 0.68rem 0.88rem;
 }
 
 .stat-card strong {
   display: block;
-  font-size: 1.8rem;
+  font-size: 1.52rem;
   line-height: 1;
+}
+
+.stat-card-line {
+  display: flex;
+  align-items: center;
+}
+
+.stat-card-line strong {
+  width: 100%;
+  font-size: 1.08rem;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stat-card span {
@@ -156,7 +244,14 @@ label span {
 
 .layout {
   display: grid;
-  grid-template-columns: minmax(320px, 400px) minmax(320px, 420px) minmax(360px, 1fr);
+  grid-template-columns: minmax(320px, 420px) minmax(360px, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.registration-layout {
+  display: grid;
+  grid-template-columns: minmax(320px, 520px);
   gap: 1rem;
   align-items: start;
 }
@@ -171,7 +266,7 @@ label span {
 }
 
 .panel-camera {
-  grid-column: 3;
+  grid-column: 2;
   grid-row: 1 / span 2;
 }
 
@@ -251,6 +346,33 @@ label span {
   margin: 0;
 }
 
+.collapse-button {
+  padding: 0.55rem 0.95rem;
+}
+
+.camera-toolbar,
+.camera-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  align-items: center;
+}
+
+.camera-toolbar {
+  justify-content: space-between;
+}
+
+.camera-toolbar > .pill {
+  margin-inline: auto;
+  min-height: 2.75rem;
+  padding: 0.55rem 0.95rem;
+  justify-content: center;
+}
+
+.camera-toolbar-actions {
+  justify-content: end;
+}
+
 .participant-list {
   display: grid;
   gap: 0.65rem;
@@ -286,6 +408,8 @@ label span {
 .heat-card h3,
 .current-heat-header h3 {
   display: block;
+  margin-block-start: 0;
+  margin-block-end: 0;
 }
 
 .participant-meta span,
@@ -319,6 +443,19 @@ label span {
   gap: 1rem;
 }
 
+.current-heat-result,
+.current-heat-subcard {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.current-heat-subcard {
+  padding: 0.9rem;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.52);
+  border: 1px solid rgba(31, 36, 48, 0.08);
+}
+
 .current-heat-header {
   display: flex;
   justify-content: space-between;
@@ -346,6 +483,12 @@ label span {
 .pill.good {
   color: var(--good);
   background: rgba(19, 117, 71, 0.12);
+}
+
+.pill.ready {
+  color: white;
+  background: linear-gradient(135deg, var(--good) 0%, #0c5c38 100%);
+  box-shadow: 0 10px 20px rgba(19, 117, 71, 0.22);
 }
 
 .pill.warn {
@@ -386,6 +529,37 @@ label span {
   border-radius: 16px;
   border: 1px solid rgba(31, 36, 48, 0.08);
   background: rgba(255, 255, 255, 0.62);
+}
+
+.lane-entry-copy {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.lane-entry.compact {
+  padding: 0.25rem 0.8rem;
+  background: rgba(255, 255, 255, 0.5);
+}
+
+.compact-lane-list {
+  gap: 0.25rem;
+}
+
+.compact-heat-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.compact-heat-header h4 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.compact-empty-copy {
+  padding: 0.75rem 0.9rem;
 }
 
 .lane-marker {
@@ -469,6 +643,40 @@ label span {
 .camera-controls {
   display: grid;
   gap: 0.9rem;
+}
+
+.camera-settings {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.readiness-banner {
+  padding: 0.95rem 1rem;
+  border-radius: 16px;
+  border: 1px solid rgba(31, 36, 48, 0.08);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.readiness-banner.neutral {
+  color: var(--track);
+  background: rgba(18, 53, 91, 0.08);
+}
+
+.readiness-banner.warn {
+  color: var(--warn);
+  background: rgba(179, 98, 0, 0.12);
+}
+
+.readiness-banner.ready {
+  color: white;
+  background: linear-gradient(135deg, var(--good) 0%, #0c5c38 100%);
+  box-shadow: 0 14px 28px rgba(19, 117, 71, 0.2);
+}
+
+.primary-button.is-armed {
+  background: linear-gradient(135deg, var(--good) 0%, #0c5c38 100%);
+  box-shadow: 0 12px 22px rgba(19, 117, 71, 0.28);
 }
 
 .detector-readout {
@@ -630,9 +838,254 @@ label span {
   font-weight: 700;
 }
 
+@media (max-width: 1600px), (max-height: 900px) {
+  input,
+  textarea {
+    padding: 0.65rem 0.8rem;
+    border-radius: 10px;
+  }
+
+  label {
+    gap: 0.3rem;
+  }
+
+  label span {
+    font-size: 0.74rem;
+  }
+
+  .app-shell {
+    max-width: 1420px;
+    padding: 1.15rem 0.9rem 1.6rem;
+  }
+
+  .hero {
+    margin-bottom: 0.95rem;
+  }
+
+  .hero-actions,
+  .hero-stats-grid {
+    gap: 0.6rem;
+  }
+
+  .view-tabs {
+    gap: 0.3rem;
+    padding: 0;
+  }
+
+  .view-tab {
+    padding: 0.62rem 0.95rem;
+    font-size: 0.92rem;
+  }
+
+  .hero-stats {
+    flex-basis: 440px;
+    min-width: min(100%, 440px);
+  }
+
+  .stat-card {
+    min-width: 136px;
+    padding: 0.6rem 0.78rem;
+    border-radius: 16px;
+  }
+
+  .stat-card strong {
+    font-size: 1.42rem;
+  }
+
+  .stat-card-line strong {
+    font-size: 1rem;
+  }
+
+  .layout {
+    grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
+    gap: 0.85rem;
+  }
+
+  .registration-layout {
+    grid-template-columns: minmax(300px, 460px);
+    gap: 0.85rem;
+  }
+
+  .panel {
+    padding: 1rem;
+    border-radius: 20px;
+  }
+
+  .panel-heading {
+    gap: 0.8rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .panel-heading-actions,
+  .stack-form,
+  .participant-toolbar,
+  .button-row,
+  .camera-toolbar,
+  .camera-toolbar-group,
+  .camera-stage,
+  .camera-controls,
+  .camera-settings,
+  .rounds-board,
+  .round-column,
+  .round-group,
+  .current-heat-card {
+    gap: 0.7rem;
+  }
+
+  .panel-heading h2 {
+    font-size: 1.4rem;
+  }
+
+  .primary-button,
+  .secondary-button,
+  .ghost-button,
+  .lane-action {
+    padding: 0.8rem 1rem;
+    font-size: 0.92rem;
+  }
+
+  .toggle {
+    gap: 0.55rem;
+  }
+
+  .toggle input {
+    transform: scale(1.05);
+  }
+
+  .collapse-button {
+    padding: 0.5rem 0.82rem;
+  }
+
+  .camera-toolbar > .pill {
+    min-height: 2.35rem;
+    padding: 0.45rem 0.8rem;
+  }
+
+  .participant-list {
+    gap: 0.55rem;
+    max-height: 340px;
+  }
+
+  .participant-row,
+  .lane-entry,
+  .score-chip {
+    gap: 0.65rem;
+    padding: 0.2rem 0.8rem;
+  }
+
+  .participant-row {
+    border-radius: 14px;
+  }
+
+  .participant-badge,
+  .remove-button {
+    width: 1.95rem;
+    height: 1.95rem;
+    font-size: 0.88rem;
+  }
+
+  .empty-state {
+    min-height: 92px;
+    border-radius: 16px;
+  }
+
+  .current-heat-header {
+    gap: 0.8rem;
+    padding-bottom: 0.55rem;
+  }
+
+  .current-heat-subcard {
+    padding: 0.8rem;
+    border-radius: 16px;
+  }
+
+  .pill {
+    padding: 0.3rem 0.68rem;
+    font-size: 0.76rem;
+  }
+
+  .lane-list,
+  .lane-scores,
+  .placement-strip {
+    gap: 0.25rem;
+  }
+
+  .placement-chip {
+    padding: 0.35rem 0.65rem;
+    font-size: 0.86rem;
+  }
+
+  .lane-marker {
+    width: 1.8rem;
+    height: 1.8rem;
+    font-size: 0.82rem;
+  }
+
+  .lane-entry.compact {
+    padding: 0.1rem 0.4rem;
+  }
+
+  .lane-action {
+    min-width: 5.2rem;
+  }
+
+  .readiness-banner,
+  .detector-readout,
+  .standings-card,
+  .heat-card {
+    padding: 0.8rem 0.9rem;
+  }
+
+  .readiness-banner,
+  .detector-readout {
+    border-radius: 14px;
+  }
+
+  .rounds-board {
+    grid-template-columns: repeat(2, minmax(300px, 1fr));
+  }
+
+  .round-column h3 {
+    font-size: 1.08rem;
+  }
+
+  .stage-header,
+  .stage-meta,
+  .heat-card-header,
+  .heat-footer {
+    gap: 0.65rem;
+  }
+
+  .standings-table {
+    font-size: 0.88rem;
+  }
+
+  .standings-table th,
+  .standings-table td {
+    padding: 0.45rem 0.35rem;
+  }
+
+  .standings-table th {
+    font-size: 0.7rem;
+  }
+
+  .heat-card {
+    border-radius: 16px;
+    gap: 0.6rem;
+  }
+
+  .heat-footer {
+    font-size: 0.82rem;
+  }
+}
+
 @media (max-width: 1200px) {
   .layout {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .registration-layout {
+    grid-template-columns: 1fr;
   }
 
   .panel-camera {
@@ -650,9 +1103,15 @@ label span {
     padding: 1rem 0.8rem 2rem;
   }
 
-  .hero,
-  .layout {
+  .layout,
+  .registration-layout {
     grid-template-columns: 1fr;
+  }
+
+  .hero-actions,
+  .hero-stats,
+  .hero-stats-grid {
+    width: 100%;
   }
 
   .panel-rounds,
@@ -665,6 +1124,13 @@ label span {
   }
 
   .hero-stats-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  .view-tabs {
+    display: grid;
     grid-template-columns: 1fr 1fr;
+    width: 100%;
   }
 }

@@ -10,20 +10,135 @@
     <div class="app-shell">
       <header class="hero">
         <div>
-          <p class="eyebrow">75th Old Mill</p>
-          <h1>Kub Car Race Control</h1>
-          <p class="hero-copy">
-            Register racers, run a four-round preliminary with lane-balanced
-            scoring, cut to a top-8 final.
-          </p>
           <div class="hero-actions">
+            <div class="view-tabs" role="tablist" aria-label="Main views">
+              <button
+                id="tab-race-control"
+                class="view-tab is-active"
+                type="button"
+                role="tab"
+                aria-selected="true"
+                aria-controls="race-control-view"
+              >
+                Race Control
+              </button>
+              <button
+                id="tab-registration"
+                class="view-tab"
+                type="button"
+                role="tab"
+                aria-selected="false"
+                aria-controls="registration-view"
+              >
+                Registration
+              </button>
+            </div>
             <button id="open-spectator" class="secondary-button">Open Spectator Screen</button>
+            <button id="undo-button" class="ghost-button">Undo Last Change</button>
+            <div class="hero-stats" id="hero-stats"></div>
           </div>
         </div>
-        <div class="hero-stats" id="hero-stats"></div>
       </header>
 
-      <main class="layout">
+      <section id="race-control-view" class="layout" role="tabpanel" aria-labelledby="tab-race-control">
+        <section class="panel panel-current">
+          <div class="panel-heading">
+            <div class="panel-heading-actions">
+              <button id="advance-spectator" class="secondary-button">Next Heat</button>
+              <button id="arm-detector" class="primary-button" type="button" hidden>Ready..</button>
+              <button id="rerun-button" class="ghost-button" type="button" hidden>Rerun</button>
+            </div>
+          </div>
+
+          <div id="current-heat-card" class="current-heat-card empty-state">
+            Generate heats to start the event.
+          </div>
+        </section>
+
+        <section class="panel panel-camera">
+          <div class="camera-stage">
+            <div class="video-frame">
+              <video id="camera-feed" autoplay muted playsinline></video>
+              <canvas id="overlay-canvas"></canvas>
+            </div>
+            <div class="camera-controls">
+              <div class="camera-toolbar">
+                <div id="camera-status" class="pill neutral">Camera offline</div>
+                <div class="camera-toolbar-group camera-toolbar-actions">
+                  <button id="start-camera" class="secondary-button">Start Camera</button>
+                  <button
+                    id="toggle-camera-settings"
+                    class="ghost-button collapse-button"
+                    type="button"
+                    aria-expanded="true"
+                    aria-controls="camera-settings"
+                  >
+                    Hide Settings
+                  </button>
+                </div>
+              </div>
+
+              <div id="race-ready-banner" class="readiness-banner neutral">
+                Camera offline. Start the camera to prepare the next heat.
+              </div>
+
+              <div id="camera-settings" class="camera-settings">
+                <label class="toggle">
+                  <input id="auto-record" type="checkbox" checked />
+                  <span>Automatically record detected winner</span>
+                </label>
+
+                <label>
+                  <span>Finish line position</span>
+                  <input id="band-y" type="range" min="0.15" max="0.92" step="0.01" value="0.74" />
+                </label>
+
+                <label>
+                  <span>Finish line height</span>
+                  <input id="band-height" type="range" min="0.04" max="0.3" step="0.01" value="0.12" />
+                </label>
+
+                <label>
+                  <span>Finish line width</span>
+                  <input id="band-width" type="range" min="0.3" max="1" step="0.01" value="1" />
+                </label>
+
+                <label>
+                  <span>Motion threshold</span>
+                  <input id="threshold" type="range" min="6" max="50" step="1" value="18" />
+                </label>
+
+                <div id="detector-readout" class="detector-readout">
+                  Start the camera, align the finish line band, then arm detection to capture finish order.
+                </div>
+
+                <div id="lane-scores" class="lane-scores"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel panel-rounds">
+          <div class="panel-heading">
+            <div>
+              <p class="panel-kicker">3. Bracket</p>
+              <h2>Schedule and Standings</h2>
+            </div>
+          </div>
+
+          <div id="rounds-board" class="rounds-board empty-state">
+            The preliminary and final schedule will appear here after generation.
+          </div>
+        </section>
+      </section>
+
+      <section
+        id="registration-view"
+        class="registration-layout"
+        role="tabpanel"
+        aria-labelledby="tab-registration"
+        hidden
+      >
         <section class="panel panel-participants">
           <div class="panel-heading">
             <div>
@@ -69,92 +184,26 @@
             Add racers to build the event.
           </div>
         </section>
+      </section>
+    </div>
 
-        <section class="panel panel-current">
-          <div class="panel-heading">
-            <div>
-              <p class="panel-kicker">2. Race Desk</p>
-              <h2>Current Heat</h2>
-            </div>
-            <div class="panel-heading-actions">
-              <button id="advance-spectator" class="secondary-button">Move To Next Heat</button>
-              <button id="undo-button" class="ghost-button">Undo Last Change</button>
-            </div>
-          </div>
-
-          <div id="current-heat-card" class="current-heat-card empty-state">
-            Generate heats to start the event.
-          </div>
-        </section>
-
-        <section class="panel panel-camera">
-          <div class="panel-heading">
-            <div>
-              <p class="panel-kicker">3. Finish Camera</p>
-              <h2>Webcam Finish Detection</h2>
-            </div>
-            <div id="camera-status" class="pill neutral">Camera offline</div>
-          </div>
-
-          <div class="camera-stage">
-            <div class="video-frame">
-              <video id="camera-feed" autoplay muted playsinline></video>
-              <canvas id="overlay-canvas"></canvas>
-            </div>
-            <div class="camera-controls">
-              <div class="button-row">
-                <button id="start-camera" class="secondary-button">Start Camera</button>
-                <button id="stop-camera" class="ghost-button">Stop Camera</button>
-                <button id="arm-detector" class="primary-button">Arm Auto Detect</button>
-              </div>
-
-              <label class="toggle">
-                <input id="auto-record" type="checkbox" checked />
-                <span>Automatically record detected winner</span>
-              </label>
-
-              <label>
-                <span>Finish line position</span>
-                <input id="band-y" type="range" min="0.15" max="0.92" step="0.01" value="0.74" />
-              </label>
-
-              <label>
-                <span>Finish line height</span>
-                <input id="band-height" type="range" min="0.04" max="0.3" step="0.01" value="0.12" />
-              </label>
-
-              <label>
-                <span>Finish line width</span>
-                <input id="band-width" type="range" min="0.3" max="1" step="0.01" value="1" />
-              </label>
-
-              <label>
-                <span>Motion threshold</span>
-                <input id="threshold" type="range" min="6" max="50" step="1" value="18" />
-              </label>
-
-              <div id="detector-readout" class="detector-readout">
-                Start the camera, align the finish line band, then arm detection to capture finish order.
-              </div>
-
-              <div id="lane-scores" class="lane-scores"></div>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel panel-rounds">
-          <div class="panel-heading">
-            <div>
-              <p class="panel-kicker">4. Bracket</p>
-              <h2>Schedule and Standings</h2>
-            </div>
-          </div>
-
-          <div id="rounds-board" class="rounds-board empty-state">
-            The preliminary and final schedule will appear here after generation.
-          </div>
-        </section>
-      </main>
+    <div
+      id="rerun-confirm-modal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="rerun-confirm-title"
+      aria-describedby="rerun-confirm-message"
+      hidden
+    >
+      <div class="modal-card" role="document">
+        <h3 id="rerun-confirm-title">Confirm Rerun</h3>
+        <p id="rerun-confirm-message">Clear this recorded result and reopen the heat for rerun?</p>
+        <div class="modal-actions">
+          <button id="rerun-confirm-cancel" class="ghost-button" type="button">Cancel</button>
+          <button id="rerun-confirm-submit" class="primary-button" type="button">Rerun Heat</button>
+        </div>
+      </div>
     </div>
 
     <script type="module" src="./app.js"></script>
