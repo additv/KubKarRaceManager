@@ -10,12 +10,11 @@
     <div class="app-shell">
       <header class="hero">
         <div>
-          <p class="eyebrow">Kub Kar Race Control</p>
-          <h1>Run a four-lane derby without paper brackets.</h1>
+          <p class="eyebrow">75th Old Mill</p>
+          <h1>Kub Car Race Control</h1>
           <p class="hero-copy">
             Register racers, run a four-round preliminary with lane-balanced
-            scoring, cut to a top-8 final, let the webcam capture finish order,
-            and rerun a bad heat when needed.
+            scoring, cut to a top-8 final.
           </p>
           <div class="hero-actions">
             <button id="open-spectator" class="secondary-button">Open Spectator Screen</button>
@@ -77,7 +76,10 @@
               <p class="panel-kicker">2. Race Desk</p>
               <h2>Current Heat</h2>
             </div>
-            <button id="undo-button" class="ghost-button">Undo Last Change</button>
+            <div class="panel-heading-actions">
+              <button id="advance-spectator" class="secondary-button">Move To Next Heat</button>
+              <button id="undo-button" class="ghost-button">Undo Last Change</button>
+            </div>
           </div>
 
           <div id="current-heat-card" class="current-heat-card empty-state">
@@ -119,6 +121,11 @@
               <label>
                 <span>Finish line height</span>
                 <input id="band-height" type="range" min="0.04" max="0.3" step="0.01" value="0.12" />
+              </label>
+
+              <label>
+                <span>Finish line width</span>
+                <input id="band-width" type="range" min="0.3" max="1" step="0.01" value="1" />
               </label>
 
               <label>

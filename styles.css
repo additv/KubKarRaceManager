@@ -183,6 +183,13 @@ label span {
   margin-bottom: 1rem;
 }
 
+.panel-heading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  justify-content: end;
+}
+
 .panel-heading h2 {
   margin: 0;
   font-size: 1.65rem;

@@ -8,22 +8,53 @@ const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(B
 
 const elements = {
   spectatorStatus: document.querySelector("#spectator-status"),
-  currentHeat: document.querySelector("#current-heat"),
-  nextHeat: document.querySelector("#next-heat"),
-  standingsTitle: document.querySelector("#standings-title"),
-  stageSummary: document.querySelector("#stage-summary"),
-  standingsBoard: document.querySelector("#standings-board"),
-  replayTitle: document.querySelector("#replay-title"),
-  replayMeta: document.querySelector("#replay-meta"),
-  replayShell: document.querySelector("#replay-shell"),
+  cameraIndicator: document.querySelector("#camera-indicator"),
+  viewRoot: document.querySelector("#view-root"),
+  liveBackground: document.querySelector("#live-background"),
 };
 
 const runtime = {
   replayUrl: null,
+  latestReplay: null,
+  backgroundStream: null,
+  usingSharedStream: false,
+  currentSharedStream: null,
+  standingsScrollRaf: null,
+  standingsSetupRaf: null,
+  standingsScrollPauseUntil: 0,
+  standingsScrollElement: null,
+  standingsTrackElement: null,
+  standingsResizeObserver: null,
+};
+
+window.__kubkarSetLiveStream = async (stream) => {
+  if (runtime.currentSharedStream === stream) {
+    return;
+  }
+
+  runtime.currentSharedStream = stream || null;
+  runtime.usingSharedStream = Boolean(stream);
+  runtime.backgroundStream = stream || null;
+  elements.liveBackground.srcObject = stream || null;
+
+  if (stream) {
+    elements.cameraIndicator.textContent = "Shared track cam live";
+    await elements.liveBackground.play().catch(() => {});
+    return;
+  }
+
+  if (window.opener) {
+    elements.cameraIndicator.textContent = "Waiting for shared track cam";
+  } else {
+    elements.cameraIndicator.textContent = "Track cam unavailable";
+  }
 };
 
 render();
 hydrateReplay();
+startBackgroundVideo();
+
+window.addEventListener("resize", queueStandingsAutoScrollSetup);
 
 window.addEventListener("storage", (event) => {
   if (event.key === STORAGE_KEY) {
@@ -51,157 +82,423 @@ function loadState() {
   }
 }
 
-function render() {
-  const state = loadState();
-  const currentHeat = getCurrentHeat(state);
-  const nextHeat = getNextHeat(state);
-  const activeStage = getActiveStage(state);
-  const championId = getChampionId(state);
-
-  if (!state?.tournament) {
-    elements.spectatorStatus.textContent = "Waiting for race control";
-    elements.currentHeat.innerHTML = '<div class="empty-copy">Generate the tournament on the operator screen.</div>';
-    elements.nextHeat.innerHTML = '<div class="empty-copy">The next matchup will appear here.</div>';
-    elements.standingsTitle.textContent = "Standings";
-    elements.stageSummary.textContent = "";
-    elements.standingsBoard.className = "standings-board empty-copy";
-    elements.standingsBoard.textContent = "Standings will appear here once the tournament has been generated.";
+async function startBackgroundVideo() {
+  if (window.opener) {
+    elements.cameraIndicator.textContent = "Waiting for shared track cam";
     return;
   }
 
-  elements.spectatorStatus.textContent = championId
-    ? `Champion: ${describeParticipant(state, championId)}`
-    : currentHeat
-      ? `Live: ${labelHeat(currentHeat)}`
-      : "Awaiting next result";
-
-  renderHeatCard(elements.currentHeat, state, currentHeat, "Waiting for the next heat.");
-  renderHeatCard(elements.nextHeat, state, nextHeat, "The next matchup will appear here after this heat.");
-
-  if (!activeStage) {
-    elements.standingsTitle.textContent = "Standings";
-    elements.stageSummary.textContent = "";
-    elements.standingsBoard.className = "standings-board empty-copy";
-    elements.standingsBoard.textContent = "Standings unavailable.";
+  if (!navigator.mediaDevices?.getUserMedia) {
+    elements.cameraIndicator.textContent = "Track cam unsupported";
     return;
   }
 
-  const completed = activeStage.heats.filter(isHeatComplete).length;
-  elements.standingsTitle.textContent = `${activeStage.label} Standings`;
-  elements.stageSummary.textContent = `${completed}/${activeStage.heats.length} heats complete`;
-  renderStandings(state, activeStage);
-}
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: "environment",
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
 
-function renderHeatCard(element, state, heat, emptyText) {
-  if (!heat) {
-    element.innerHTML = `<div class="empty-copy">${escapeHtml(emptyText)}</div>`;
-    return;
+    runtime.backgroundStream = stream;
+    elements.liveBackground.srcObject = stream;
+    await elements.liveBackground.play();
+    elements.cameraIndicator.textContent = "Track cam live";
+  } catch {
+    elements.cameraIndicator.textContent = "Track cam unavailable";
   }
-
-  element.innerHTML = `
-    <div class="heat-title">${escapeHtml(labelHeat(heat))}</div>
-    <div class="lane-grid">
-      ${heat.laneAssignments
-        .map((entry) => {
-          const participant = getParticipantById(state, entry.participantId);
-          return `
-            <div class="lane-row">
-              <div class="lane-pill lane-${entry.lane}">Lane ${entry.lane}</div>
-              <div class="lane-copy">
-                <strong>${escapeHtml(participant?.name || "Unknown racer")}</strong>
-                <span>${escapeHtml(participant?.carName || "No car name")}</span>
-              </div>
-            </div>
-          `;
-        })
-        .join("")}
-    </div>
-  `;
-}
-
-function renderStandings(state, stage) {
-  if (!stage.standings?.length) {
-    elements.standingsBoard.className = "standings-board empty-copy";
-    elements.standingsBoard.textContent = "Waiting for the first recorded heat.";
-    return;
-  }
-
-  elements.standingsBoard.className = "standings-board";
-  elements.standingsBoard.innerHTML = `
-    <div class="standings-head">
-      <span>Rank</span>
-      <span>Racer</span>
-      <span>Pts</span>
-      <span>1sts</span>
-      <span>Heats</span>
-    </div>
-    ${stage.standings
-      .slice(0, Math.min(10, stage.standings.length))
-      .map((row) => {
-        const participant = getParticipantById(state, row.participantId);
-        const rowClass = [
-          "standing-row",
-          row.rank === 1 ? "top" : "",
-          stage.key === "preliminary" && row.rank === FINALIST_COUNT ? "cutoff" : "",
-        ]
-          .filter(Boolean)
-          .join(" ");
-
-        return `
-          <div class="${rowClass}">
-            <div class="rank-badge">#${row.rank}</div>
-            <div class="standing-name">
-              <strong>${escapeHtml(participant?.name || "Unknown racer")}</strong>
-              <span>${escapeHtml(participant?.carName || "No car name")}</span>
-            </div>
-            <div class="stat-number">${row.points}</div>
-            <div class="stat-number">${row.firsts}</div>
-            <div class="stat-number">${row.heats}</div>
-          </div>
-        `;
-      })
-      .join("")}
-  `;
 }
 
 async function hydrateReplay() {
   const replay = await loadLatestReplay().catch(() => null);
+
   if (runtime.replayUrl) {
     URL.revokeObjectURL(runtime.replayUrl);
     runtime.replayUrl = null;
   }
 
-  if (!replay?.blob) {
-    elements.replayTitle.textContent = "Latest Heat";
-    elements.replayMeta.textContent = "";
-    elements.replayShell.className = "replay-shell empty-copy";
-    elements.replayShell.textContent = "A replay clip will appear here after the first recorded heat with an active camera feed.";
+  runtime.latestReplay = replay;
+  if (replay?.blob) {
+    runtime.replayUrl = URL.createObjectURL(replay.blob);
+  }
+
+  render();
+}
+
+function render() {
+  const state = loadState();
+  const snapshot = buildSnapshot(state);
+  const isResultMode = snapshot.presentation.mode === "result" && Boolean(snapshot.resultHeat);
+
+  elements.liveBackground.classList.toggle("is-hidden", isResultMode && Boolean(runtime.replayUrl));
+  renderRibbon(snapshot, isResultMode);
+  renderView(snapshot, isResultMode);
+  queueStandingsAutoScrollSetup();
+}
+
+function buildSnapshot(state) {
+  const currentHeat = getCurrentHeat(state);
+  const nextHeat = getNextHeat(state);
+  const activeStage = getActiveStage(state);
+  const championId = getChampionId(state);
+  const presentation = {
+    mode: state?.presentation?.mode || "live",
+    resultHeatId: state?.presentation?.resultHeatId || null,
+  };
+  const resultHeat = presentation.resultHeatId ? getHeatById(state, presentation.resultHeatId) : null;
+  const placementHeat = resultHeat || getLatestCompletedHeat(state);
+  const placements = placementHeat ? getPlacingsForHeat(state, placementHeat) : [];
+  const placementMap = new Map(placements.map((entry) => [entry.participantId, entry]));
+  const standings = activeStage?.standings || [];
+
+  return {
+    state,
+    currentHeat,
+    nextHeat,
+    activeStage,
+    championId,
+    presentation,
+    resultHeat,
+    placementHeat,
+    placements,
+    placementMap,
+    standings,
+  };
+}
+
+function renderRibbon(snapshot, isResultMode) {
+  if (!snapshot.state?.tournament) {
+    elements.spectatorStatus.textContent = "Waiting for race control";
     return;
   }
 
-  runtime.replayUrl = URL.createObjectURL(replay.blob);
-  elements.replayTitle.textContent = replay.heatLabel || "Latest Heat";
-  elements.replayMeta.textContent = replay.savedAt
-    ? new Date(replay.savedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })
-    : "";
-  elements.replayShell.className = "replay-shell";
-  elements.replayShell.innerHTML = `
-    <video class="replay-video" src="${runtime.replayUrl}" autoplay muted playsinline controls></video>
-    <div class="replay-summary">
-      <strong>${escapeHtml(replay.heatLabel || "Latest Heat")}</strong>
-      <span>${escapeHtml(replay.finishSummary || "Replay captured")}</span>
-    </div>
-  `;
+  if (snapshot.championId) {
+    elements.spectatorStatus.textContent = `Champion: ${describeParticipant(snapshot.state, snapshot.championId)}`;
+    return;
+  }
 
-  const video = elements.replayShell.querySelector("video");
-  configureReplayWindow(video, replay.clipStartSec, replay.clipEndSec);
+  if (isResultMode && snapshot.resultHeat) {
+    elements.spectatorStatus.textContent = `Result: ${labelHeat(snapshot.resultHeat)}`;
+    return;
+  }
+
+  elements.spectatorStatus.textContent = snapshot.currentHeat
+    ? `Live: ${labelHeat(snapshot.currentHeat)}`
+    : "Waiting for next heat";
+}
+
+function renderView(snapshot, isResultMode) {
+  if (!snapshot.state?.tournament) {
+    elements.viewRoot.innerHTML = `
+      <section class="broadcast-view">
+        <div class="layout-grid">
+          <article class="glass-panel">
+            <p class="panel-kicker">Awaiting Event Setup</p>
+            <h2>Generate the tournament on the operator screen.</h2>
+          </article>
+        </div>
+      </section>
+    `;
+    return;
+  }
+
+  elements.viewRoot.innerHTML = isResultMode
+    ? renderResultLayout(snapshot)
+    : renderLiveLayout(snapshot);
+
+  const replayVideo = elements.viewRoot.querySelector("[data-replay-video]");
+  if (replayVideo && runtime.replayUrl) {
+    configureReplayWindow(replayVideo, runtime.latestReplay?.clipStartSec, runtime.latestReplay?.clipEndSec);
+  }
+}
+
+function renderLiveLayout(snapshot) {
+  return `
+    <section class="broadcast-view">
+      <div class="layout-grid">
+        <section class="column">
+          <article class="glass-panel current-panel">
+            <div class="panel-header">
+              <div>
+                <p class="panel-kicker">Current Racers</p>
+              </div>
+            </div>
+            <div class="lane-list">
+              ${snapshot.currentHeat ? renderLaneRows(snapshot.currentHeat, snapshot.state, false) : '<div class="empty-copy">Heat assignments will appear here.</div>'}
+            </div>
+          </article>
+        </section>
+
+        <section class="column">
+          <article class="glass-panel standings-panel">
+            <div class="panel-header">
+              <div>
+                <img class="panel-logo" src="./logo.png" alt="Kub Kar Race" />
+                <p class="panel-kicker">${escapeHtml(snapshot.activeStage?.label || "Current")} Standings</p>
+                <h3>${escapeHtml(getStageProgress(snapshot.activeStage))}</h3>
+              </div>
+            </div>
+            <div class="standings-scroll" data-standings-scroll>
+              <div class="standings-track" data-standings-track>
+                <div class="ranking-list" data-ranking-list>
+                  ${snapshot.standings.length ? renderRankingRows(snapshot.state, snapshot.standings, null) : '<div class="empty-copy">Standings will appear after the first heat.</div>'}
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article class="glass-panel compact next-panel">
+            <div class="panel-header">
+              <div>
+                <p class="panel-kicker">Next Racers</p>
+              </div>
+            </div>
+            <div class="next-list">
+              ${snapshot.nextHeat ? renderLaneRows(snapshot.nextHeat, snapshot.state, true) : '<div class="empty-copy">No next heat assigned yet.</div>'}
+            </div>
+          </article>
+        </section>
+      </div>
+    </section>
+  `;
+}
+
+function renderResultLayout(snapshot) {
+  return `
+    <section class="broadcast-view result-view">
+      ${
+        runtime.replayUrl
+          ? `<video class="replay-background" src="${runtime.replayUrl}" data-replay-video autoplay muted playsinline></video>`
+          : ""
+      }
+      <div class="result-overlay"></div>
+      <div class="layout-grid">
+        <section class="column">
+          <article class="glass-panel current-panel">
+            <div class="panel-header">
+              <div>
+                <p class="panel-kicker">Just Finished</p>
+                <h2>${escapeHtml(snapshot.resultHeat ? labelHeat(snapshot.resultHeat) : "Latest Result")}</h2>
+              </div>
+            </div>
+            <div class="lane-list">
+              ${snapshot.resultHeat ? renderLaneRows(snapshot.resultHeat, snapshot.state, true, snapshot.placementMap) : '<div class="empty-copy">Result data unavailable.</div>'}
+            </div>
+          </article>
+        </section>
+
+        <section class="column">
+          <article class="glass-panel standings-panel">
+            <div class="panel-header">
+              <div>
+                <img class="panel-logo" src="./logo.png" alt="Kub Kar Race" />
+                <p class="panel-kicker">${escapeHtml(snapshot.activeStage?.label || "Current")} Standings</p>
+                <h3>${escapeHtml(snapshot.resultHeat ? labelHeat(snapshot.resultHeat) : "Official Result")}</h3>
+              </div>
+            </div>
+            <div class="standings-scroll" data-standings-scroll>
+              <div class="standings-track" data-standings-track>
+                <div class="ranking-list" data-ranking-list>
+                  ${snapshot.standings.length ? renderRankingRows(snapshot.state, snapshot.standings, snapshot.placementMap) : '<div class="empty-copy">Standings unavailable.</div>'}
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article class="glass-panel compact next-panel">
+            <div class="panel-header">
+              <div>
+                <p class="panel-kicker">Next Racers</p>
+                <h3>${escapeHtml(snapshot.currentHeat ? labelHeat(snapshot.currentHeat) : "No heat on deck")}</h3>
+              </div>
+            </div>
+            <div class="next-list">
+              ${snapshot.currentHeat ? renderLaneRows(snapshot.currentHeat, snapshot.state, true) : '<div class="empty-copy">Waiting for operator to advance.</div>'}
+            </div>
+          </article>
+        </section>
+      </div>
+    </section>
+  `;
+}
+
+function renderLaneRows(heat, state, compact, placementMap = null) {
+  return heat.laneAssignments
+    .map((entry) => {
+      const participant = getParticipantById(state, entry.participantId);
+      const placement = placementMap?.get(entry.participantId) || null;
+      return `
+        <div class="${compact ? "next-row" : "lane-row"}">
+          <div class="lane-pill lane-${entry.lane}">Lane ${entry.lane}</div>
+          <div class="name-copy">
+            <strong>${escapeHtml(participant?.name || "Unknown racer")}</strong>
+            <span>${escapeHtml(participant?.carName || "No car name")}</span>
+            ${placement ? `<div class="result-badge">${escapeHtml(placement.place)} · ${placement.points} pts</div>` : ""}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderRankingRows(state, rows, placementMap) {
+  return rows
+    .map((row) => {
+      const participant = getParticipantById(state, row.participantId);
+      const placement = placementMap?.get(row.participantId) || null;
+      return `
+        <div class="ranking-row">
+          <div class="rank-pill">#${row.rank}</div>
+          <div class="ranking-copy">
+            <strong>${escapeHtml(participant?.name || "Unknown racer")}</strong>
+            <span>${escapeHtml(participant?.carName || "No car name")}</span>
+          </div>
+          ${
+            placement
+              ? `<div class="place-pill ${placeClass(placement.place)}">${escapeHtml(placement.place)}</div>`
+              : ``
+          }
+          <div class="score-pill">${row.points}pts</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function placeClass(place) {
+  return {
+    "1st": "first",
+    "2nd": "second",
+    "3rd": "third",
+    "4th": "fourth",
+  }[place] || "";
+}
+
+function setupStandingsAutoScroll() {
+  if (runtime.standingsSetupRaf) {
+    window.cancelAnimationFrame(runtime.standingsSetupRaf);
+    runtime.standingsSetupRaf = null;
+  }
+
+  if (runtime.standingsScrollRaf) {
+    window.cancelAnimationFrame(runtime.standingsScrollRaf);
+    runtime.standingsScrollRaf = null;
+  }
+
+  if (runtime.standingsResizeObserver) {
+    runtime.standingsResizeObserver.disconnect();
+    runtime.standingsResizeObserver = null;
+  }
+
+  const scrollElement = elements.viewRoot.querySelector("[data-standings-scroll]");
+  const trackElement = elements.viewRoot.querySelector("[data-standings-track]");
+  const primaryList = elements.viewRoot.querySelector("[data-ranking-list]");
+  runtime.standingsScrollElement = scrollElement;
+  runtime.standingsTrackElement = trackElement;
+  runtime.standingsScrollPauseUntil = 0;
+
+  if (!scrollElement || !trackElement || !primaryList) {
+    return;
+  }
+
+  trackElement.style.transform = "translateY(0)";
+  trackElement
+    .querySelectorAll(".ranking-list.duplicate, .standings-loop-gap")
+    .forEach((node) => node.remove());
+
+  const contentHeight = primaryList.scrollHeight;
+  const viewportHeight = scrollElement.clientHeight;
+  if (contentHeight <= viewportHeight + 4) {
+    observeStandingsSize(scrollElement);
+    return;
+  }
+
+  const loopGap = 12;
+  const duplicateList = primaryList.cloneNode(true);
+  duplicateList.classList.add("duplicate");
+  duplicateList.setAttribute("aria-hidden", "true");
+
+  const gapElement = document.createElement("div");
+  gapElement.className = "standings-loop-gap";
+  gapElement.style.height = `${loopGap}px`;
+
+  trackElement.append(gapElement, duplicateList);
+
+  const cycleDistance = contentHeight + loopGap;
+  const speedPxPerSecond = 32;
+  let offset = 0;
+  let lastTimestamp = null;
+
+  const tick = (timestamp) => {
+    if (runtime.standingsScrollElement !== scrollElement || runtime.standingsTrackElement !== trackElement) {
+      return;
+    }
+
+    if (runtime.standingsScrollPauseUntil && timestamp < runtime.standingsScrollPauseUntil) {
+      runtime.standingsScrollRaf = window.requestAnimationFrame(tick);
+      return;
+    }
+
+    if (lastTimestamp === null) {
+      lastTimestamp = timestamp;
+    }
+
+    const deltaSeconds = (timestamp - lastTimestamp) / 1000;
+    lastTimestamp = timestamp;
+    offset += speedPxPerSecond * deltaSeconds;
+    trackElement.style.transform = `translateY(${-offset}px)`;
+
+    if (offset >= cycleDistance) {
+      offset = 0;
+      trackElement.style.transform = "translateY(0)";
+      runtime.standingsScrollPauseUntil = timestamp + 1800;
+    }
+
+    runtime.standingsScrollRaf = window.requestAnimationFrame(tick);
+  };
+
+  runtime.standingsScrollPauseUntil = performance.now() + 1200;
+  runtime.standingsScrollRaf = window.requestAnimationFrame(tick);
+  observeStandingsSize(scrollElement);
+}
+
+function queueStandingsAutoScrollSetup() {
+  if (runtime.standingsSetupRaf) {
+    window.cancelAnimationFrame(runtime.standingsSetupRaf);
+  }
+
+  runtime.standingsSetupRaf = window.requestAnimationFrame(() => {
+    runtime.standingsSetupRaf = window.requestAnimationFrame(() => {
+      runtime.standingsSetupRaf = null;
+      setupStandingsAutoScroll();
+    });
+  });
+}
+
+function observeStandingsSize(scrollElement) {
+  if (typeof ResizeObserver === "undefined" || !scrollElement) {
+    return;
+  }
+
+  const observedPanel = scrollElement.closest(".standings-panel");
+  if (!observedPanel) {
+    return;
+  }
+
+  runtime.standingsResizeObserver = new ResizeObserver(() => {
+    if (runtime.standingsScrollElement === scrollElement) {
+      queueStandingsAutoScrollSetup();
+    }
+  });
+
+  runtime.standingsResizeObserver.observe(observedPanel);
+  runtime.standingsResizeObserver.observe(scrollElement);
 }
 
 function configureReplayWindow(video, clipStartSec, clipEndSec) {
-  if (!video) {
-    return;
-  }
-
   const safeStart = Math.max(0, Number(clipStartSec) || 0);
   const safeEnd = Number.isFinite(clipEndSec) ? Number(clipEndSec) : null;
 
@@ -226,6 +523,25 @@ function configureReplayWindow(video, clipStartSec, clipEndSec) {
   video.addEventListener("ended", () => {
     video.currentTime = safeStart;
     void video.play().catch(() => {});
+  });
+}
+
+function getPlacingsForHeat(state, heat) {
+  if (!heat?.finishOrder?.length) {
+    return [];
+  }
+
+  return heat.finishOrder.map((lane, index) => {
+    const assignment = heat.laneAssignments.find((entry) => entry.lane === lane);
+    const participant = getParticipantById(state, assignment?.participantId);
+    return {
+      participantId: assignment?.participantId || null,
+      place: ordinal(index + 1),
+      lane,
+      name: participant?.name || "Unknown racer",
+      carName: participant?.carName || "",
+      points: [4, 3, 2, 1][index] || 0,
+    };
   });
 }
 
@@ -274,6 +590,30 @@ function getNextHeat(state) {
   return heats[1] || null;
 }
 
+function getLatestCompletedHeat(state) {
+  if (!state?.tournament) {
+    return null;
+  }
+
+  return [
+    ...state.tournament.stages.preliminary.heats,
+    ...state.tournament.stages.final.heats,
+  ]
+    .filter(isHeatComplete)
+    .sort((left, right) => new Date(right.completedAt || 0) - new Date(left.completedAt || 0))[0] || null;
+}
+
+function getHeatById(state, heatId) {
+  if (!state?.tournament || !heatId) {
+    return null;
+  }
+
+  return [
+    ...state.tournament.stages.preliminary.heats,
+    ...state.tournament.stages.final.heats,
+  ].find((heat) => heat.id === heatId) || null;
+}
+
 function getChampionId(state) {
   const finalStage = state?.tournament?.stages?.final;
   if (!finalStage?.completed || !finalStage.standings?.length) {
@@ -296,8 +636,21 @@ function isHeatComplete(heat) {
   return Boolean(heat?.finishOrder?.length && heat.finishOrder.length === heat.laneAssignments.length);
 }
 
+function getStageProgress(stage) {
+  if (!stage?.heats?.length) {
+    return "";
+  }
+
+  return `${stage.heats.filter(isHeatComplete).length}/${stage.heats.length} heats complete`;
+}
+
 function labelHeat(heat) {
   return `${heat.stageLabel} · Round ${heat.roundNumber}, Heat ${heat.heatNumber}`;
+}
+
+function ordinal(position) {
+  const labels = ["1st", "2nd", "3rd", "4th"];
+  return labels[position - 1] || `${position}th`;
 }
 
 function escapeHtml(value) {

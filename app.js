@@ -6,6 +6,7 @@ const LANE_COUNT = 4;
 const STAGE_ROUNDS = 4;
 const FINALIST_COUNT = 8;
 const POINTS_BY_POSITION = [4, 3, 2, 1];
+const BYE_PARTICIPANT_PREFIX = "__bye__";
 
 const initialState = () => ({
   participants: [],
@@ -14,9 +15,14 @@ const initialState = () => ({
   settings: {
     shuffleOnGenerate: false,
   },
+  presentation: {
+    mode: "live",
+    resultHeatId: null,
+  },
   webcam: {
     bandY: 0.74,
     bandHeight: 0.12,
+    bandWidth: 1,
     threshold: 18,
     autoRecord: true,
   },
@@ -54,6 +60,8 @@ const runtime = {
     lastScores: Array(LANE_COUNT).fill(0),
     finished: false,
   },
+  spectatorWindow: null,
+  spectatorSyncInterval: null,
 };
 
 runtime.sampleContext = runtime.sampleCanvas.getContext("2d", { willReadFrequently: true });
@@ -71,6 +79,7 @@ const elements = {
   openSpectator: document.querySelector("#open-spectator"),
   resetEvent: document.querySelector("#reset-event"),
   currentHeatCard: document.querySelector("#current-heat-card"),
+  advanceSpectator: document.querySelector("#advance-spectator"),
   undoButton: document.querySelector("#undo-button"),
   roundsBoard: document.querySelector("#rounds-board"),
   cameraStatus: document.querySelector("#camera-status"),
@@ -83,6 +92,7 @@ const elements = {
   armDetector: document.querySelector("#arm-detector"),
   bandY: document.querySelector("#band-y"),
   bandHeight: document.querySelector("#band-height"),
+  bandWidth: document.querySelector("#band-width"),
   threshold: document.querySelector("#threshold"),
   autoRecord: document.querySelector("#auto-record"),
 };
@@ -92,6 +102,7 @@ syncControlsFromState();
 recomputeTournamentState();
 render();
 startProcessingLoop();
+void startCamera();
 
 function bindEvents() {
   elements.participantForm.addEventListener("submit", (event) => {
@@ -110,6 +121,8 @@ function bindEvents() {
         carName,
       });
       state.tournament = null;
+      state.presentation.mode = "live";
+      state.presentation.resultHeatId = null;
     });
     clearReplayStorage();
 
@@ -145,6 +158,8 @@ function bindEvents() {
         });
       });
       state.tournament = null;
+      state.presentation.mode = "live";
+      state.presentation.resultHeatId = null;
     });
     clearReplayStorage();
 
@@ -161,6 +176,8 @@ function bindEvents() {
     mutateState("Removed participant", () => {
       state.participants = state.participants.filter((participant) => participant.id !== participantId);
       state.tournament = null;
+      state.presentation.mode = "live";
+      state.presentation.resultHeatId = null;
     });
     clearReplayStorage();
   });
@@ -175,6 +192,8 @@ function bindEvents() {
     mutateState("Generated tournament schedule", () => {
       state.settings.shuffleOnGenerate = elements.shuffleOrder.checked;
       state.tournament = buildTournament(state.participants, state.settings.shuffleOnGenerate);
+      state.presentation.mode = "live";
+      state.presentation.resultHeatId = null;
     });
     clearReplayStorage();
   });
@@ -194,6 +213,17 @@ function bindEvents() {
     clearReplayStorage();
     syncControlsFromState();
     render();
+  });
+
+  elements.advanceSpectator?.addEventListener("click", () => {
+    if (state.presentation.mode !== "result") {
+      return;
+    }
+
+    mutateState("Advanced spectator to next heat", () => {
+      state.presentation.mode = "live";
+      state.presentation.resultHeatId = null;
+    });
   });
 
   elements.undoButton.addEventListener("click", undoLastChange);
@@ -254,6 +284,12 @@ function bindEvents() {
     renderDetectorReadout();
   });
 
+  elements.bandWidth.addEventListener("input", () => {
+    state.webcam.bandWidth = Number(elements.bandWidth.value);
+    persistState();
+    renderDetectorReadout();
+  });
+
   elements.threshold.addEventListener("input", () => {
     state.webcam.threshold = Number(elements.threshold.value);
     persistState();
@@ -271,6 +307,7 @@ function syncControlsFromState() {
   elements.shuffleOrder.checked = state.settings.shuffleOnGenerate;
   elements.bandY.value = String(state.webcam.bandY);
   elements.bandHeight.value = String(state.webcam.bandHeight);
+  elements.bandWidth.value = String(state.webcam.bandWidth);
   elements.threshold.value = String(state.webcam.threshold);
   elements.autoRecord.checked = state.webcam.autoRecord;
 }
@@ -287,6 +324,7 @@ function loadState() {
       ...initialState(),
       ...parsed,
       settings: { ...initialState().settings, ...(parsed.settings || {}) },
+      presentation: { ...initialState().presentation, ...(parsed.presentation || {}) },
       webcam: { ...initialState().webcam, ...(parsed.webcam || {}) },
       tournament: parsed.tournament || null,
       history: Array.isArray(parsed.history) ? parsed.history : [],
@@ -308,6 +346,7 @@ function mutateState(label, updater) {
       participants: state.participants,
       tournament: state.tournament,
       settings: state.settings,
+      presentation: state.presentation,
       webcam: state.webcam,
     }),
   });
@@ -334,6 +373,7 @@ function undoLastChange() {
   state.participants = restored.participants || [];
   state.tournament = restored.tournament || null;
   state.settings = { ...state.settings, ...(restored.settings || {}) };
+  state.presentation = { ...state.presentation, ...(restored.presentation || {}) };
   state.webcam = { ...state.webcam, ...(restored.webcam || {}) };
   clearDraft();
   resetDetector("Last change undone.");
@@ -345,7 +385,8 @@ function undoLastChange() {
 }
 
 function openSpectatorScreen() {
-  window.open("./spectator.html", "kubkar-spectator", "noopener,noreferrer");
+  runtime.spectatorWindow = window.open("./spectator.html", "kubkar-spectator");
+  startSpectatorSync();
 }
 
 function clearReplayStorage() {
@@ -366,10 +407,6 @@ function createId() {
 function validateParticipantCount(count) {
   if (count < FINALIST_COUNT) {
     return `Add at least ${FINALIST_COUNT} racers before generating this tournament format.`;
-  }
-
-  if (count % LANE_COUNT !== 0) {
-    return "This format currently requires the number of racers to be divisible by 4 so every round has full four-car heats.";
   }
 
   return null;
@@ -409,10 +446,16 @@ function buildStage(stageKey, label, participantIds) {
         stageLabel: label,
         roundNumber: roundIndex + 1,
         heatNumber: heatIndex + 1,
-        laneAssignments: laneAssignments.map((participantId, laneIndex) => ({
-          lane: laneIndex + 1,
-          participantId,
-        })),
+        laneAssignments: laneAssignments
+          .map((participantId, laneIndex) =>
+            isByeParticipant(participantId)
+              ? null
+              : {
+                  lane: laneIndex + 1,
+                  participantId,
+                },
+          )
+          .filter(Boolean),
         finishOrder: [],
         resultMode: null,
         completedAt: null,
@@ -432,33 +475,31 @@ function buildStage(stageKey, label, participantIds) {
 }
 
 function createStageAssignments(participantIds) {
-  const bucketSize = participantIds.length / LANE_COUNT;
+  const paddedParticipantIds = padParticipantIds(participantIds);
+  const bucketSize = paddedParticipantIds.length / LANE_COUNT;
   const bucketsByRound = Array.from({ length: STAGE_ROUNDS }, () =>
     Array.from({ length: LANE_COUNT }, () => []),
   );
 
-  participantIds.forEach((participantId, seedIndex) => {
+  paddedParticipantIds.forEach((participantId, seedIndex) => {
     for (let roundIndex = 0; roundIndex < STAGE_ROUNDS; roundIndex += 1) {
       const laneIndex = (seedIndex + roundIndex) % LANE_COUNT;
       bucketsByRound[roundIndex][laneIndex].push(participantId);
     }
   });
 
-  const identity = Array.from({ length: bucketSize }, (_, index) => index);
-  let bestPlan = assemblePlan(bucketsByRound, Array.from({ length: STAGE_ROUNDS }, () => [
-    identity,
-    identity,
-    identity,
-    identity,
-  ]));
+  let bestPlan = assemblePlan(
+    bucketsByRound,
+    bucketsByRound.map((roundBuckets, roundIndex) =>
+      createRoundPermutations(roundBuckets, roundIndex, false),
+    ),
+  );
   let bestScore = scorePlan(bestPlan);
   const attempts = Math.max(120, bucketSize * 80);
 
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const permutations = Array.from({ length: STAGE_ROUNDS }, () =>
-      Array.from({ length: LANE_COUNT }, (_, laneIndex) =>
-        laneIndex === 0 ? [...identity] : shuffleArray(identity),
-      ),
+    const permutations = bucketsByRound.map((roundBuckets, roundIndex) =>
+      createRoundPermutations(roundBuckets, roundIndex, true),
     );
 
     const candidate = assemblePlan(bucketsByRound, permutations);
@@ -488,22 +529,41 @@ function assemblePlan(bucketsByRound, permutations) {
 function scorePlan(plan) {
   const pairCounts = new Map();
   const heatCounts = new Map();
+  const byeExposure = new Map();
+  const realParticipants = new Set();
+  let score = 0;
 
   plan.forEach((roundHeats) => {
+    const heatSizes = roundHeats.map((heat) => heat.filter((participantId) => !isByeParticipant(participantId)).length);
+    const largestHeat = Math.max(...heatSizes);
+    const smallestHeat = Math.min(...heatSizes);
+
+    score += (largestHeat - smallestHeat) * 150;
+
     roundHeats.forEach((heat) => {
-      const heatKey = [...heat].sort().join("|");
+      const realHeat = heat.filter((participantId) => !isByeParticipant(participantId));
+      const byeCount = heat.length - realHeat.length;
+
+      realHeat.forEach((participantId) => {
+        realParticipants.add(participantId);
+        byeExposure.set(participantId, (byeExposure.get(participantId) || 0) + byeCount);
+      });
+
+      if (realHeat.length < 2) {
+        score += (2 - realHeat.length) * 1200;
+      }
+
+      const heatKey = [...realHeat].sort().join("|");
       heatCounts.set(heatKey, (heatCounts.get(heatKey) || 0) + 1);
 
-      for (let left = 0; left < heat.length; left += 1) {
-        for (let right = left + 1; right < heat.length; right += 1) {
-          const pairKey = [heat[left], heat[right]].sort().join("|");
+      for (let left = 0; left < realHeat.length; left += 1) {
+        for (let right = left + 1; right < realHeat.length; right += 1) {
+          const pairKey = [realHeat[left], realHeat[right]].sort().join("|");
           pairCounts.set(pairKey, (pairCounts.get(pairKey) || 0) + 1);
         }
       }
     });
   });
-
-  let score = 0;
 
   pairCounts.forEach((count) => {
     if (count > 1) {
@@ -517,7 +577,69 @@ function scorePlan(plan) {
     }
   });
 
+  const exposureValues = [...realParticipants].map((participantId) => byeExposure.get(participantId) || 0);
+  const averageExposure =
+    exposureValues.reduce((total, exposure) => total + exposure, 0) / (exposureValues.length || 1);
+
+  exposureValues.forEach((exposure) => {
+    score += Math.pow(exposure - averageExposure, 2) * 8;
+  });
+
   return score;
+}
+
+function padParticipantIds(participantIds) {
+  const byeCount = (LANE_COUNT - (participantIds.length % LANE_COUNT || LANE_COUNT)) % LANE_COUNT;
+  if (!byeCount) {
+    return [...participantIds];
+  }
+
+  return [
+    ...participantIds,
+    ...Array.from({ length: byeCount }, (_, index) => `${BYE_PARTICIPANT_PREFIX}${index + 1}`),
+  ];
+}
+
+function isByeParticipant(participantId) {
+  return typeof participantId === "string" && participantId.startsWith(BYE_PARTICIPANT_PREFIX);
+}
+
+function createRoundPermutations(roundBuckets, roundIndex, shouldShuffle) {
+  const heatCount = roundBuckets[0].length;
+  const permutations = roundBuckets.map((bucket) => {
+    const indices = Array.from({ length: bucket.length }, (_, index) => index);
+    return shouldShuffle ? shuffleArray(indices) : indices;
+  });
+
+  const byeAssignments = roundBuckets
+    .map((bucket, laneIndex) => ({
+      laneIndex,
+      bucketIndex: bucket.findIndex((participantId) => isByeParticipant(participantId)),
+    }))
+    .filter((entry) => entry.bucketIndex !== -1);
+
+  if (!byeAssignments.length) {
+    return permutations;
+  }
+
+  const targetHeats = shouldShuffle
+    ? shuffleArray(Array.from({ length: heatCount }, (_, index) => index)).slice(0, byeAssignments.length)
+    : byeAssignments.map((_, index) => (roundIndex + index) % heatCount);
+
+  byeAssignments.forEach((assignment, index) => {
+    moveItemToPosition(permutations[assignment.laneIndex], assignment.bucketIndex, targetHeats[index]);
+  });
+
+  return permutations;
+}
+
+function moveItemToPosition(items, item, targetIndex) {
+  const currentIndex = items.indexOf(item);
+  if (currentIndex === -1 || currentIndex === targetIndex) {
+    return;
+  }
+
+  [items[currentIndex], items[targetIndex]] = [items[targetIndex], items[currentIndex]];
 }
 
 function shuffleArray(items) {
@@ -598,7 +720,7 @@ function computeStageStandings(stage, seedOrder) {
     }
 
     heat.finishOrder.forEach((lane, positionIndex) => {
-      const participantId = heat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+      const participantId = getLaneAssignment(heat, lane)?.participantId;
       const row = rowMap.get(participantId);
       if (!row) {
         return;
@@ -672,6 +794,10 @@ function getCurrentHeat() {
   }
 
   return null;
+}
+
+function getLaneAssignment(heat, lane) {
+  return heat?.laneAssignments.find((entry) => entry.lane === lane) || null;
 }
 
 function getChampion() {
@@ -769,6 +895,8 @@ function recordHeatResult(heatId, finishOrder, mode) {
     context.heat.finishOrder = [...finishOrder];
     context.heat.resultMode = mode;
     context.heat.completedAt = new Date().toISOString();
+    state.presentation.mode = "result";
+    state.presentation.resultHeatId = heatId;
   });
 
   const summary = formatFinishOrder(context.heat);
@@ -788,7 +916,13 @@ function clearHeatResult(heatId, shouldTrackHistory = false) {
   };
 
   if (shouldTrackHistory) {
-    mutateState(`Cleared result for ${labelHeat(context.heat)}`, action);
+    mutateState(`Cleared result for ${labelHeat(context.heat)}`, () => {
+      action();
+      if (state.presentation.resultHeatId === heatId) {
+        state.presentation.mode = "live";
+        state.presentation.resultHeatId = null;
+      }
+    });
   } else {
     action();
     clearDraft();
@@ -816,7 +950,7 @@ function labelHeat(heat) {
 function formatFinishOrder(heat) {
   return heat.finishOrder
     .map((lane, index) => {
-      const participantId = heat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+      const participantId = getLaneAssignment(heat, lane)?.participantId;
       const participant = getParticipantById(participantId);
       return `${ordinal(index + 1)} ${participant?.name || `Lane ${lane}`}`;
     })
@@ -835,8 +969,20 @@ function render() {
   renderStages();
   renderDetectorReadout();
   renderLaneScores();
+  renderPresentationControls();
   updateCameraStatus();
   syncReplayCapture();
+  syncSpectatorStream();
+}
+
+function renderPresentationControls() {
+  if (!elements.advanceSpectator) {
+    return;
+  }
+
+  const showingResult = state.presentation.mode === "result" && Boolean(state.presentation.resultHeatId);
+  elements.advanceSpectator.disabled = !showingResult;
+  elements.advanceSpectator.textContent = showingResult ? "Move To Next Heat" : "Spectator Live";
 }
 
 function renderHeroStats() {
@@ -939,14 +1085,15 @@ function renderCurrentHeat() {
   const draft = ensureDraftForHeat(currentHeat.id);
   const placementMap = new Map(draft.finishOrder.map((lane, index) => [lane, index + 1]));
   const nextPlacement = draft.finishOrder.length + 1;
+  const maxPlacement = currentHeat.laneAssignments.length;
   const finishOrderSummary = draft.finishOrder.length
     ? draft.finishOrder
         .map((lane, index) => {
-          const participantId = currentHeat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+          const participantId = getLaneAssignment(currentHeat, lane)?.participantId;
           return `<span class="placement-chip">${ordinal(index + 1)} · ${escapeHtml(describeParticipant(participantId))}</span>`;
         })
         .join("")
-    : '<span class="subtle">Choose finish order from 1st through 4th.</span>';
+    : `<span class="subtle">Choose finish order from 1st through ${ordinal(maxPlacement)}.</span>`;
 
   elements.currentHeatCard.className = "current-heat-card";
   elements.currentHeatCard.innerHTML = `
@@ -956,7 +1103,7 @@ function renderCurrentHeat() {
         <h3>${labelHeat(currentHeat)}</h3>
         <p class="subtle">Points: 1st = 4, 2nd = 3, 3rd = 2, 4th = 1</p>
       </div>
-      <div class="pill neutral">${escapeHtml(`Mark ${ordinal(Math.min(nextPlacement, 4))}`)}</div>
+      <div class="pill neutral">${escapeHtml(`Mark ${ordinal(Math.min(nextPlacement, maxPlacement))}`)}</div>
     </div>
     <div class="lane-list">
       ${currentHeat.laneAssignments
@@ -1191,6 +1338,7 @@ async function startCamera() {
     await elements.video.play();
     resizeOverlay();
     syncReplayCapture();
+    syncSpectatorStream();
     renderDetectorReadout("Camera live. Align the finish band and arm detection to capture full finish order.");
     updateCameraStatus();
   } catch (error) {
@@ -1211,12 +1359,42 @@ function stopCamera() {
   elements.video.srcObject = null;
   resetDetector("Camera stopped.");
   updateCameraStatus();
+  syncSpectatorStream();
 }
 
 function updateCameraStatus(forcedText) {
   const text = forcedText || (runtime.stream ? "Camera live" : "Camera offline");
   elements.cameraStatus.textContent = text;
   elements.cameraStatus.className = `pill ${runtime.stream ? "good" : "neutral"}`;
+}
+
+function startSpectatorSync() {
+  if (runtime.spectatorSyncInterval) {
+    window.clearInterval(runtime.spectatorSyncInterval);
+  }
+
+  runtime.spectatorSyncInterval = window.setInterval(syncSpectatorStream, 1000);
+  syncSpectatorStream();
+}
+
+function syncSpectatorStream() {
+  const spectatorWindow = runtime.spectatorWindow;
+  if (!spectatorWindow || spectatorWindow.closed) {
+    runtime.spectatorWindow = null;
+    if (runtime.spectatorSyncInterval) {
+      window.clearInterval(runtime.spectatorSyncInterval);
+      runtime.spectatorSyncInterval = null;
+    }
+    return;
+  }
+
+  try {
+    if (typeof spectatorWindow.__kubkarSetLiveStream === "function") {
+      spectatorWindow.__kubkarSetLiveStream(runtime.stream);
+    }
+  } catch {
+    // The spectator window may still be loading; the sync loop will retry.
+  }
 }
 
 function pickReplayMimeType() {
@@ -1414,7 +1592,7 @@ function armDetector() {
 
   clearDraft();
   resetDetector(
-    `Watching ${labelHeat(currentHeat)}. All four lanes need to cross the finish band to capture complete order.`,
+    `Watching ${labelHeat(currentHeat)}. ${currentHeat.laneAssignments.length} active lanes need to cross the finish band to capture complete order.`,
   );
   runtime.detector.armed = true;
   runtime.detector.armedHeatId = currentHeat.id;
@@ -1447,6 +1625,7 @@ function renderDetectorReadout(message) {
   const parts = [
     `Finish line ${Math.round(state.webcam.bandY * 100)}% down frame`,
     `band height ${Math.round(state.webcam.bandHeight * 100)}%`,
+    `band width ${Math.round(state.webcam.bandWidth * 100)}%`,
     `threshold ${state.webcam.threshold}`,
     state.webcam.autoRecord ? "auto-record on" : "auto-record off",
   ];
@@ -1479,29 +1658,28 @@ function drawOverlay() {
   const height = elements.overlay.height;
   ctx.clearRect(0, 0, width, height);
 
-  const bandTop = Math.floor(height * state.webcam.bandY);
-  const bandHeight = Math.max(10, Math.floor(height * state.webcam.bandHeight));
-  const laneWidth = width / LANE_COUNT;
+  const band = getFinishBandRect(width, height, 10);
+  const laneWidth = band.width / LANE_COUNT;
 
   ctx.strokeStyle = "rgba(255,255,255,0.95)";
   ctx.lineWidth = 3;
-  ctx.strokeRect(0, bandTop, width, bandHeight);
+  ctx.strokeRect(band.left, band.top, band.width, band.height);
 
   for (let lane = 0; lane < LANE_COUNT; lane += 1) {
-    const x = lane * laneWidth;
+    const x = band.left + lane * laneWidth;
     ctx.strokeStyle = laneColor(lane + 1);
     ctx.lineWidth = 2;
-    ctx.strokeRect(x, bandTop, laneWidth, bandHeight);
+    ctx.strokeRect(x, band.top, laneWidth, band.height);
 
     ctx.fillStyle = "rgba(15, 23, 42, 0.62)";
-    ctx.fillRect(x + 8, bandTop + 8, 42, 28);
+    ctx.fillRect(x + 8, band.top + 8, 42, 28);
     ctx.fillStyle = "white";
     ctx.font = "bold 18px sans-serif";
-    ctx.fillText(String(lane + 1), x + 22, bandTop + 28);
+    ctx.fillText(String(lane + 1), x + 22, band.top + 28);
 
     if (runtime.detector.triggerTimes[lane]) {
       ctx.fillStyle = "rgba(19, 117, 71, 0.24)";
-      ctx.fillRect(x, bandTop, laneWidth, bandHeight);
+      ctx.fillRect(x, band.top, laneWidth, band.height);
     }
   }
 }
@@ -1517,12 +1695,11 @@ function processVideoFrame(now) {
   runtime.sampleCanvas.height = sampleHeight;
   runtime.sampleContext.drawImage(elements.video, 0, 0, sampleWidth, sampleHeight);
 
-  const bandTop = Math.floor(sampleHeight * state.webcam.bandY);
-  const bandHeight = Math.max(6, Math.floor(sampleHeight * state.webcam.bandHeight));
-  const laneWidth = sampleWidth / LANE_COUNT;
-  const image = runtime.sampleContext.getImageData(0, bandTop, sampleWidth, bandHeight);
+  const band = getFinishBandRect(sampleWidth, sampleHeight, 6);
+  const laneWidth = band.width / LANE_COUNT;
+  const image = runtime.sampleContext.getImageData(band.left, band.top, band.width, band.height);
   const { data } = image;
-  const pixelCount = sampleWidth * bandHeight;
+  const pixelCount = band.width * band.height;
 
   if (!runtime.detector.baseline || runtime.detector.baseline.length !== pixelCount) {
     runtime.detector.baseline = new Float32Array(pixelCount);
@@ -1541,9 +1718,9 @@ function processVideoFrame(now) {
   const counts = Array(LANE_COUNT).fill(0);
   const adaptAlpha = runtime.detector.armed && runtime.detector.firstTriggerAt ? 0.01 : 0.06;
 
-  for (let y = 0; y < bandHeight; y += 2) {
-    for (let x = 0; x < sampleWidth; x += 2) {
-      const pixelIndex = y * sampleWidth + x;
+  for (let y = 0; y < band.height; y += 2) {
+    for (let x = 0; x < band.width; x += 2) {
+      const pixelIndex = y * band.width + x;
       const dataIndex = pixelIndex * 4;
       const laneIndex = Math.min(LANE_COUNT - 1, Math.floor(x / laneWidth));
       const value = grayscale(data[dataIndex], data[dataIndex + 1], data[dataIndex + 2]);
@@ -1571,7 +1748,8 @@ function processVideoFrame(now) {
     return;
   }
 
-  currentHeat.laneAssignments.forEach((entry, laneIndex) => {
+  currentHeat.laneAssignments.forEach((entry) => {
+    const laneIndex = entry.lane - 1;
     const score = runtime.detector.lastScores[laneIndex];
 
     if (score >= state.webcam.threshold) {
@@ -1594,7 +1772,9 @@ function processVideoFrame(now) {
     return;
   }
 
-  const triggeredCount = runtime.detector.triggerTimes.filter(Boolean).length;
+  const triggeredCount = currentHeat.laneAssignments.filter(
+    (entry) => runtime.detector.triggerTimes[entry.lane - 1] !== null,
+  ).length;
   const requiredCount = currentHeat.laneAssignments.length;
   const settleTimeReached = now - runtime.detector.firstTriggerAt > 180;
   const timeoutReached = now - runtime.detector.firstTriggerAt > 1800;
@@ -1614,9 +1794,10 @@ function processVideoFrame(now) {
 }
 
 function finalizeDetectedOrder(heat) {
+  const activeLanes = new Set(heat.laneAssignments.map((entry) => entry.lane));
   const finishOrder = runtime.detector.triggerTimes
     .map((time, index) => ({ lane: index + 1, time }))
-    .filter((entry) => entry.time !== null)
+    .filter((entry) => entry.time !== null && activeLanes.has(entry.lane))
     .sort((left, right) => left.time - right.time)
     .map((entry) => entry.lane);
 
@@ -1637,7 +1818,7 @@ function finalizeDetectedOrder(heat) {
 function formatLaneOrderForMessage(heat, finishOrder) {
   return finishOrder
     .map((lane, index) => {
-      const participantId = heat.laneAssignments.find((entry) => entry.lane === lane)?.participantId;
+      const participantId = getLaneAssignment(heat, lane)?.participantId;
       return `${ordinal(index + 1)} ${describeParticipant(participantId)}`;
     })
     .join(" · ");
@@ -1648,7 +1829,7 @@ function renderLaneScores() {
 
   elements.laneScores.innerHTML = Array.from({ length: LANE_COUNT }, (_, index) => {
     const lane = index + 1;
-    const participantId = currentHeat?.laneAssignments[index]?.participantId || null;
+    const participantId = getLaneAssignment(currentHeat, lane)?.participantId || null;
     const label = participantId ? describeParticipant(participantId) : "No racer";
     const score = runtime.detector.lastScores[index] || 0;
     const stateLabel = runtime.detector.triggerTimes[index]
@@ -1673,6 +1854,20 @@ function renderLaneScores() {
 
 function grayscale(red, green, blue) {
   return red * 0.299 + green * 0.587 + blue * 0.114;
+}
+
+function getFinishBandRect(frameWidth, frameHeight, minBandHeight) {
+  const bandWidth = Math.max(LANE_COUNT * 8, Math.floor(frameWidth * state.webcam.bandWidth));
+  const bandHeight = Math.max(minBandHeight, Math.floor(frameHeight * state.webcam.bandHeight));
+  const left = Math.max(0, Math.floor((frameWidth - bandWidth) / 2));
+  const top = Math.floor(frameHeight * state.webcam.bandY);
+
+  return {
+    left,
+    top: Math.max(0, Math.min(frameHeight - bandHeight, top)),
+    width: Math.min(frameWidth, bandWidth),
+    height: Math.min(frameHeight, bandHeight),
+  };
 }
 
 function formatTimestamp(value) {

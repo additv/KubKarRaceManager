@@ -17,33 +17,42 @@ Browser-based MVP for managing a four-lane Kub Kar or pinewood derby event.
 
 Camera access works best from `http://localhost`, not from a raw `file://` page.
 
-From this directory, start any simple local web server. Two built-in options are:
+Install dependencies once:
 
 ```bash
-python3 -m http.server 4173
+npm install
 ```
 
-or
+Start the Vite dev server with hot reload:
 
 ```bash
-php -S localhost:4173
+npm run dev
 ```
 
-Then open:
+Vite will print the local URL, typically:
 
 ```text
-http://localhost:4173
+http://localhost:5173
 ```
 
 Operator view:
 
-- [http://localhost:4173](http://localhost:4173)
+- [http://localhost:5173](http://localhost:5173)
 
 Spectator view:
 
-- [http://localhost:4173/spectator.html](http://localhost:4173/spectator.html)
+- [http://localhost:5173/spectator.html](http://localhost:5173/spectator.html)
 
 The operator screen also includes an `Open Spectator Screen` button.
+
+The spectator screen now runs in two presenter-controlled states:
+
+- Live state: unblurred track camera in the background, current racers on the left, standings on the right, and the next racers below.
+- Result state: looping finish replay in the background, the finished heat on the left, standings on the right with place badges for the racers who just finished, and the next racers below.
+
+Use `Move To Next Heat` in the control UI to bring the spectator screen back from the result state to the live state.
+
+If you want the spectator screen to reuse the same live camera feed as the operator view, open it from the main UI with `Open Spectator Screen`. Browsers often block the same camera from being opened independently in two tabs.
 
 ## Tournament format
 
@@ -56,8 +65,8 @@ This app now targets the format below:
 
 Current assumptions:
 
-- The number of racers must be divisible by 4.
 - At least 8 racers are required so a top-8 final makes sense.
+- If the racer count is not divisible by 4, some preliminary heats will run with open lanes so every racer still gets four heats and one run in each lane.
 - Ties are broken by more 1st-place finishes, then more 2nd-place finishes, then more 3rd-place finishes, then fewer 4th-place finishes, then original stage seed order.
 
 ## Webcam detection notes
