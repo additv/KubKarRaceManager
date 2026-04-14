@@ -75,7 +75,9 @@ The webcam flow is a practical prototype, not a production photo-finish system.
 
 - Aim the camera at the finish line so all four lanes are visible in frame.
 - Adjust the finish-line band so it sits where the cars cross the line.
+- Increase `Track gap` if lane dividers or spacing between lanes should be ignored by motion detection.
+- Enable `Reverse lane order` if your camera view has lane 4 on the left and lane 1 on the right.
 - Tune the motion threshold until idle lanes stay quiet and a passing car spikes.
 - Auto-record can be turned off if you want the camera to suggest a full finish order but keep operator confirmation manual.
 - If the camera misses a lane or gets the order wrong, use `Undo Last Change` or rerun the heat.
-- Replay clips are captured from the active webcam stream for the current heat and the spectator screen loops only the finish window: about one second before the first detected finish to about three seconds after the last detected finish. If the camera is off, the spectator view will still update standings but no recap video will be available for that heat.
+- Replay clips are captured from the active webcam stream for the current heat and the spectator screen loops only the finish window: about one second before the first detected finish to about three seconds after the last detected finish. Each loop plays once at normal speed and then once in slow motion. If the camera is off, the spectator view will still update standings but no recap video will be available for that heat.

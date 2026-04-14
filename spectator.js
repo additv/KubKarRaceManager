@@ -3,6 +3,8 @@ import { loadLatestReplay } from "./replay-store.js";
 const STORAGE_KEY = "kubkar-race-control-state-v2";
 const BROADCAST_CHANNEL = "kubkar-race-control-broadcast-v1";
 const FINALIST_COUNT = 8;
+const NORMAL_REPLAY_RATE = 1;
+const SLOW_MOTION_REPLAY_RATE = 0.2;
 
 const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(BROADCAST_CHANNEL) : null;
 
@@ -27,6 +29,12 @@ const runtime = {
   standingsResizeObserver: null,
 };
 
+function setCameraIndicator(text) {
+  if (elements.cameraIndicator) {
+    elements.cameraIndicator.textContent = text;
+  }
+}
+
 window.__kubkarSetLiveStream = async (stream) => {
   if (runtime.currentSharedStream === stream) {
     return;
@@ -38,15 +46,15 @@ window.__kubkarSetLiveStream = async (stream) => {
   elements.liveBackground.srcObject = stream || null;
 
   if (stream) {
-    elements.cameraIndicator.textContent = "Shared track cam live";
+    setCameraIndicator("Shared track cam live");
     await elements.liveBackground.play().catch(() => {});
     return;
   }
 
   if (window.opener) {
-    elements.cameraIndicator.textContent = "Waiting for shared track cam";
+    setCameraIndicator("Waiting for shared track cam");
   } else {
-    elements.cameraIndicator.textContent = "Track cam unavailable";
+    setCameraIndicator("Track cam unavailable");
   }
 };
 
@@ -84,12 +92,12 @@ function loadState() {
 
 async function startBackgroundVideo() {
   if (window.opener) {
-    elements.cameraIndicator.textContent = "Waiting for shared track cam";
+    setCameraIndicator("Waiting for shared track cam");
     return;
   }
 
   if (!navigator.mediaDevices?.getUserMedia) {
-    elements.cameraIndicator.textContent = "Track cam unsupported";
+    setCameraIndicator("Track cam unsupported");
     return;
   }
 
@@ -106,9 +114,9 @@ async function startBackgroundVideo() {
     runtime.backgroundStream = stream;
     elements.liveBackground.srcObject = stream;
     await elements.liveBackground.play();
-    elements.cameraIndicator.textContent = "Track cam live";
+    setCameraIndicator("Track cam live");
   } catch {
-    elements.cameraIndicator.textContent = "Track cam unavailable";
+    setCameraIndicator("Track cam unavailable");
   }
 }
 
@@ -501,29 +509,60 @@ function observeStandingsSize(scrollElement) {
 
 function configureReplayWindow(video, clipStartSec, clipEndSec) {
   const safeStart = Math.max(0, Number(clipStartSec) || 0);
-  const safeEnd = Number.isFinite(clipEndSec) ? Number(clipEndSec) : null;
+  const numericEnd = Number(clipEndSec);
+  const safeEnd =
+    Number.isFinite(numericEnd) && numericEnd > safeStart + 0.05
+      ? numericEnd
+      : null;
+  let playbackPhase = "normal";
+  let isResetting = false;
+
+  const setPlaybackRate = () => {
+    video.playbackRate = playbackPhase === "normal"
+      ? NORMAL_REPLAY_RATE
+      : SLOW_MOTION_REPLAY_RATE;
+  };
 
   const jumpToWindowStart = () => {
-    if (safeStart > 0 && Math.abs(video.currentTime - safeStart) > 0.2) {
+    if (Math.abs(video.currentTime - safeStart) > 0.2) {
       video.currentTime = safeStart;
     }
   };
 
-  video.addEventListener("loadedmetadata", () => {
+  const restartWindow = () => {
     jumpToWindowStart();
+    setPlaybackRate();
     void video.play().catch(() => {});
+  };
+
+  const advancePlaybackPhase = () => {
+    if (isResetting) {
+      return;
+    }
+
+    isResetting = true;
+    playbackPhase = playbackPhase === "normal" ? "slow" : "normal";
+    restartWindow();
+    isResetting = false;
+  };
+
+  video.addEventListener("loadedmetadata", () => {
+    playbackPhase = "normal";
+    restartWindow();
   });
 
   video.addEventListener("timeupdate", () => {
+    if (isResetting) {
+      return;
+    }
+
     if (safeEnd !== null && video.currentTime >= safeEnd) {
-      video.currentTime = safeStart;
-      void video.play().catch(() => {});
+      advancePlaybackPhase();
     }
   });
 
   video.addEventListener("ended", () => {
-    video.currentTime = safeStart;
-    void video.play().catch(() => {});
+    advancePlaybackPhase();
   });
 }
 

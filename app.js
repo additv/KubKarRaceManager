@@ -1,4 +1,4 @@
-import { clearLatestReplay, saveLatestReplay } from "./replay-store.js";
+import { clearLatestReplay, loadLatestReplay, saveLatestReplay } from "./replay-store.js";
 
 const STORAGE_KEY = "kubkar-race-control-state-v2";
 const BROADCAST_CHANNEL = "kubkar-race-control-broadcast-v1";
@@ -7,6 +7,8 @@ const STAGE_ROUNDS = 4;
 const FINALIST_COUNT = 8;
 const POINTS_BY_POSITION = [4, 3, 2, 1];
 const BYE_PARTICIPANT_PREFIX = "__bye__";
+const NORMAL_REPLAY_RATE = 1;
+const SLOW_MOTION_REPLAY_RATE = 0.2;
 
 const initialState = () => ({
   participants: [],
@@ -27,6 +29,8 @@ const initialState = () => ({
     bandY: 0.74,
     bandHeight: 0.12,
     bandWidth: 1,
+    trackGap: 0,
+    reverseLaneOrder: false,
     threshold: 18,
     autoRecord: true,
   },
@@ -50,6 +54,8 @@ const runtime = {
     heatId: null,
     chunks: [],
     latestHeatId: null,
+    latestPayload: null,
+    replayUrl: null,
     finalizing: false,
     startedAtMs: null,
     pendingWindow: null,
@@ -112,16 +118,20 @@ const elements = {
   bandY: document.querySelector("#band-y"),
   bandHeight: document.querySelector("#band-height"),
   bandWidth: document.querySelector("#band-width"),
+  trackGap: document.querySelector("#track-gap"),
+  reverseLaneOrder: document.querySelector("#reverse-lane-order"),
   threshold: document.querySelector("#threshold"),
   autoRecord: document.querySelector("#auto-record"),
 };
 
 bindEvents();
+bindChannelEvents();
 syncControlsFromState();
 recomputeTournamentState();
 render();
 startProcessingLoop();
 void startCamera();
+void hydrateLatestReplay();
 
 function bindEvents() {
   elements.participantForm.addEventListener("submit", (event) => {
@@ -356,6 +366,18 @@ function bindEvents() {
     renderDetectorReadout();
   });
 
+  elements.trackGap.addEventListener("input", () => {
+    state.webcam.trackGap = Number(elements.trackGap.value);
+    persistState();
+    renderDetectorReadout();
+  });
+
+  elements.reverseLaneOrder.addEventListener("change", () => {
+    state.webcam.reverseLaneOrder = elements.reverseLaneOrder.checked;
+    persistState();
+    renderDetectorReadout();
+  });
+
   elements.threshold.addEventListener("input", () => {
     state.webcam.threshold = Number(elements.threshold.value);
     persistState();
@@ -374,6 +396,8 @@ function syncControlsFromState() {
   elements.bandY.value = String(state.webcam.bandY);
   elements.bandHeight.value = String(state.webcam.bandHeight);
   elements.bandWidth.value = String(state.webcam.bandWidth);
+  elements.trackGap.value = String(state.webcam.trackGap || 0);
+  elements.reverseLaneOrder.checked = Boolean(state.webcam.reverseLaneOrder);
   elements.threshold.value = String(state.webcam.threshold);
   elements.autoRecord.checked = state.webcam.autoRecord;
 }
@@ -459,11 +483,38 @@ function openSpectatorScreen() {
   startSpectatorSync();
 }
 
+function bindChannelEvents() {
+  broadcastChannel?.addEventListener("message", (event) => {
+    if (event.data?.type === "replay-updated" || event.data?.type === "replay-cleared") {
+      void hydrateLatestReplay();
+    }
+  });
+}
+
 function clearReplayStorage() {
-  runtime.replay.latestHeatId = null;
+  setLatestReplayPayload(null);
   runtime.replay.pendingWindow = null;
   clearLatestReplay().catch(() => {});
   broadcastChannel?.postMessage({ type: "replay-cleared", at: Date.now() });
+}
+
+function setLatestReplayPayload(payload) {
+  if (runtime.replay.replayUrl) {
+    URL.revokeObjectURL(runtime.replay.replayUrl);
+    runtime.replay.replayUrl = null;
+  }
+
+  runtime.replay.latestPayload = payload || null;
+  runtime.replay.latestHeatId = payload?.heatId || null;
+  if (payload?.blob) {
+    runtime.replay.replayUrl = URL.createObjectURL(payload.blob);
+  }
+}
+
+async function hydrateLatestReplay() {
+  const replay = await loadLatestReplay().catch(() => null);
+  setLatestReplayPayload(replay);
+  render();
 }
 
 function createId() {
@@ -1041,6 +1092,7 @@ function render() {
   renderHeroStats();
   renderParticipants();
   renderCurrentHeat();
+  syncRaceManagerReplayVideo();
   renderStages();
   renderCameraSettings();
   renderDetectorReadout();
@@ -1210,6 +1262,7 @@ function renderCurrentHeat() {
           })}
         </div>
       </div>
+      ${renderRaceManagerReplay(resultHeat)}
       <div class="current-heat-subcard">
         <div class="compact-heat-header">
           <div>
@@ -1273,6 +1326,19 @@ function renderCurrentHeat() {
       </button>
     </div>
   `;
+}
+
+function syncRaceManagerReplayVideo() {
+  const replayVideo = elements.currentHeatCard?.querySelector("[data-manager-replay-video]");
+  if (!replayVideo) {
+    return;
+  }
+
+  configureReplayWindow(
+    replayVideo,
+    runtime.replay.latestPayload?.clipStartSec,
+    runtime.replay.latestPayload?.clipEndSec,
+  );
 }
 
 function setCurrentHeatActions({ rerunHeatId = null, showArmDetector = false } = {}) {
@@ -1392,6 +1458,33 @@ function renderFinishOrderSummary(heat, finishOrder = heat.finishOrder) {
       return `<span class="placement-chip">${ordinal(index + 1)} · ${escapeHtml(describeParticipant(participantId))}</span>`;
     })
     .join("");
+}
+
+function renderRaceManagerReplay(resultHeat) {
+  const hasReplay = Boolean(
+    runtime.replay.replayUrl &&
+      runtime.replay.latestPayload?.heatId === resultHeat.id,
+  );
+  const replayInProgress =
+    runtime.replay.finalizing &&
+    runtime.replay.heatId === resultHeat.id;
+
+  return `
+    <div class="current-heat-subcard current-heat-replay">
+      <div class="compact-heat-header">
+        <div>
+          <p class="panel-kicker">Replay</p>
+          <h4>${hasReplay ? "Finish clip" : "Replay not ready"}</h4>
+        </div>
+        <div class="pill neutral">${hasReplay ? "Ready" : replayInProgress ? "Saving..." : "Unavailable"}</div>
+      </div>
+      ${
+        hasReplay
+          ? `<video class="manager-replay-video" src="${runtime.replay.replayUrl}" data-manager-replay-video autoplay muted playsinline controls></video>`
+          : `<div class="detector-readout compact-empty-copy">${replayInProgress ? "Replay is still being prepared for this heat." : "No replay clip is available for this heat."}</div>`
+      }
+    </div>
+  `;
 }
 
 function renderStages() {
@@ -1801,7 +1894,7 @@ function getReplayWindowForHeat(heatId) {
     const firstTriggerMs = Math.min(...triggerTimes);
     const lastTriggerMs = Math.max(...triggerTimes);
     const clipStartSec = Math.max(0, (firstTriggerMs - runtime.replay.startedAtMs - 1000) / 1000);
-    const clipEndSec = Math.max(clipStartSec + 0.5, (lastTriggerMs - runtime.replay.startedAtMs + 3000) / 1000);
+    const clipEndSec = Math.max(clipStartSec + 0.5, (lastTriggerMs - runtime.replay.startedAtMs + 1000) / 1000);
     return {
       heatId,
       clipStartSec,
@@ -1848,8 +1941,7 @@ async function finalizeReplayForHeat(heatId, heat, replayWindow) {
 
       const replayBlob = chunks.length ? new Blob(chunks, { type: mimeType }) : null;
       if (replayBlob && replayBlob.size > 0) {
-        runtime.replay.latestHeatId = heatId;
-        await saveLatestReplay({
+        const replayPayload = {
           savedAt: new Date().toISOString(),
           heatId,
           heatLabel: labelHeat(heat),
@@ -1858,7 +1950,9 @@ async function finalizeReplayForHeat(heatId, heat, replayWindow) {
           clipStartSec: replayWindow?.clipStartSec ?? 0,
           clipEndSec: replayWindow?.clipEndSec ?? null,
           blob: replayBlob,
-        }).catch(() => {});
+        };
+        setLatestReplayPayload(replayPayload);
+        await saveLatestReplay(replayPayload).catch(() => {});
         broadcastChannel?.postMessage({
           type: "replay-updated",
           at: Date.now(),
@@ -1870,11 +1964,71 @@ async function finalizeReplayForHeat(heatId, heat, replayWindow) {
         runtime.replay.pendingWindow = null;
       }
 
+      render();
       syncReplayCapture();
       resolve();
     };
 
     recorder.stop();
+  });
+}
+
+function configureReplayWindow(video, clipStartSec, clipEndSec) {
+  const safeStart = Math.max(0, Number(clipStartSec) || 0);
+  const numericEnd = Number(clipEndSec);
+  const safeEnd =
+    Number.isFinite(numericEnd) && numericEnd > safeStart + 0.05
+      ? numericEnd
+      : null;
+  let playbackPhase = "normal";
+  let isResetting = false;
+
+  const setPlaybackRate = () => {
+    video.playbackRate = playbackPhase === "normal"
+      ? NORMAL_REPLAY_RATE
+      : SLOW_MOTION_REPLAY_RATE;
+  };
+
+  const jumpToWindowStart = () => {
+    if (Math.abs(video.currentTime - safeStart) > 0.2) {
+      video.currentTime = safeStart;
+    }
+  };
+
+  const restartWindow = () => {
+    jumpToWindowStart();
+    setPlaybackRate();
+    void video.play().catch(() => {});
+  };
+
+  const advancePlaybackPhase = () => {
+    if (isResetting) {
+      return;
+    }
+
+    isResetting = true;
+    playbackPhase = playbackPhase === "normal" ? "slow" : "normal";
+    restartWindow();
+    isResetting = false;
+  };
+
+  video.addEventListener("loadedmetadata", () => {
+    playbackPhase = "normal";
+    restartWindow();
+  });
+
+  video.addEventListener("timeupdate", () => {
+    if (isResetting) {
+      return;
+    }
+
+    if (safeEnd !== null && video.currentTime >= safeEnd) {
+      advancePlaybackPhase();
+    }
+  });
+
+  video.addEventListener("ended", () => {
+    advancePlaybackPhase();
   });
 }
 
@@ -1929,6 +2083,8 @@ function renderDetectorReadout(message) {
     `Finish line ${Math.round(state.webcam.bandY * 100)}% down frame`,
     `band height ${Math.round(state.webcam.bandHeight * 100)}%`,
     `band width ${Math.round(state.webcam.bandWidth * 100)}%`,
+    `track gap ${Math.round((state.webcam.trackGap || 0) * 100)}%`,
+    state.webcam.reverseLaneOrder ? "lane order reversed" : "lane order normal",
     `threshold ${state.webcam.threshold}`,
     state.webcam.autoRecord ? "auto-record on" : "auto-record off",
   ];
@@ -1962,27 +2118,35 @@ function drawOverlay() {
   ctx.clearRect(0, 0, width, height);
 
   const band = getFinishBandRect(width, height, 10);
-  const laneWidth = band.width / LANE_COUNT;
+  const laneLayout = getBandLaneLayout(band.width);
 
   ctx.strokeStyle = "rgba(255,255,255,0.95)";
   ctx.lineWidth = 3;
   ctx.strokeRect(band.left, band.top, band.width, band.height);
 
-  for (let lane = 0; lane < LANE_COUNT; lane += 1) {
-    const x = band.left + lane * laneWidth;
-    ctx.strokeStyle = laneColor(lane + 1);
+  for (let visualLaneIndex = 0; visualLaneIndex < LANE_COUNT; visualLaneIndex += 1) {
+    const laneIndex = mapVisualLaneIndex(visualLaneIndex);
+    const laneNumber = laneIndex + 1;
+    const laneRect = laneLayout.lanes[visualLaneIndex];
+    const x = band.left + laneRect.left;
+    ctx.strokeStyle = laneColor(laneNumber);
     ctx.lineWidth = 2;
-    ctx.strokeRect(x, band.top, laneWidth, band.height);
+    ctx.strokeRect(x, band.top, laneRect.width, band.height);
 
     ctx.fillStyle = "rgba(15, 23, 42, 0.62)";
     ctx.fillRect(x + 8, band.top + 8, 42, 28);
     ctx.fillStyle = "white";
     ctx.font = "bold 18px sans-serif";
-    ctx.fillText(String(lane + 1), x + 22, band.top + 28);
+    ctx.fillText(String(laneNumber), x + 22, band.top + 28);
 
-    if (runtime.detector.triggerTimes[lane]) {
+    if (runtime.detector.triggerTimes[laneIndex]) {
       ctx.fillStyle = "rgba(19, 117, 71, 0.24)";
-      ctx.fillRect(x, band.top, laneWidth, band.height);
+      ctx.fillRect(x, band.top, laneRect.width, band.height);
+    }
+
+    if (visualLaneIndex < LANE_COUNT - 1 && laneLayout.gap > 0) {
+      ctx.fillStyle = "rgba(2, 6, 23, 0.3)";
+      ctx.fillRect(x + laneRect.width, band.top, laneLayout.gap, band.height);
     }
   }
 }
@@ -1999,7 +2163,7 @@ function processVideoFrame(now) {
   runtime.sampleContext.drawImage(elements.video, 0, 0, sampleWidth, sampleHeight);
 
   const band = getFinishBandRect(sampleWidth, sampleHeight, 6);
-  const laneWidth = band.width / LANE_COUNT;
+  const laneLayout = getBandLaneLayout(band.width);
   const image = runtime.sampleContext.getImageData(band.left, band.top, band.width, band.height);
   const { data } = image;
   const pixelCount = band.width * band.height;
@@ -2025,13 +2189,16 @@ function processVideoFrame(now) {
     for (let x = 0; x < band.width; x += 2) {
       const pixelIndex = y * band.width + x;
       const dataIndex = pixelIndex * 4;
-      const laneIndex = Math.min(LANE_COUNT - 1, Math.floor(x / laneWidth));
+      const visualLaneIndex = laneIndexFromOffset(x + 0.5, laneLayout);
       const value = grayscale(data[dataIndex], data[dataIndex + 1], data[dataIndex + 2]);
       const baselineValue = runtime.detector.baseline[pixelIndex];
       const diff = Math.abs(value - baselineValue);
 
-      scores[laneIndex] += diff;
-      counts[laneIndex] += 1;
+      if (visualLaneIndex !== -1) {
+        const laneIndex = mapVisualLaneIndex(visualLaneIndex);
+        scores[laneIndex] += diff;
+        counts[laneIndex] += 1;
+      }
       runtime.detector.baseline[pixelIndex] = baselineValue * (1 - adaptAlpha) + value * adaptAlpha;
     }
   }
@@ -2171,6 +2338,50 @@ function getFinishBandRect(frameWidth, frameHeight, minBandHeight) {
     width: Math.min(frameWidth, bandWidth),
     height: Math.min(frameHeight, bandHeight),
   };
+}
+
+function getBandLaneLayout(bandWidth) {
+  const configuredGapRatio = Number(state.webcam.trackGap);
+  const gapRatio = Number.isFinite(configuredGapRatio) ? clamp(configuredGapRatio, 0, 0.12) : 0;
+  const maxGap = Math.max(0, (bandWidth - LANE_COUNT) / Math.max(1, LANE_COUNT - 1));
+  const gap = Math.min(maxGap, bandWidth * gapRatio);
+  const laneWidth = (bandWidth - gap * (LANE_COUNT - 1)) / LANE_COUNT;
+
+  const lanes = Array.from({ length: LANE_COUNT }, (_, index) => {
+    const left = index * (laneWidth + gap);
+    return {
+      left,
+      width: laneWidth,
+    };
+  });
+
+  return { lanes, gap, laneWidth };
+}
+
+function laneIndexFromOffset(offset, layout) {
+  const stride = layout.laneWidth + layout.gap;
+  if (stride <= 0) {
+    return -1;
+  }
+
+  const index = Math.floor(offset / stride);
+  if (index < 0 || index >= LANE_COUNT) {
+    return -1;
+  }
+
+  const offsetWithinStride = offset - index * stride;
+  return offsetWithinStride < layout.laneWidth ? index : -1;
+}
+
+function mapVisualLaneIndex(visualLaneIndex) {
+  if (state.webcam.reverseLaneOrder) {
+    return LANE_COUNT - 1 - visualLaneIndex;
+  }
+  return visualLaneIndex;
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
 }
 
 function formatTimestamp(value) {
