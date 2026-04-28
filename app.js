@@ -63,6 +63,8 @@ const runtime = {
   resultDraft: {
     heatId: null,
     finishOrder: [],
+    didNotFinish: [],
+    sequence: [],
   },
   detector: {
     armed: false,
@@ -304,6 +306,15 @@ function bindEvents() {
     const addPlacement = event.target.closest("[data-add-placement]");
     if (addPlacement) {
       addPlacementToDraft(addPlacement.dataset.heatId, Number(addPlacement.dataset.addPlacement));
+      return;
+    }
+
+    const toggleDidNotFinish = event.target.closest("[data-toggle-dnf]");
+    if (toggleDidNotFinish) {
+      toggleDidNotFinishInDraft(
+        toggleDidNotFinish.dataset.heatId,
+        Number(toggleDidNotFinish.dataset.toggleDnf),
+      );
       return;
     }
 
@@ -578,6 +589,7 @@ function buildStage(stageKey, label, participantIds) {
           )
           .filter(Boolean),
         finishOrder: [],
+        didNotFinish: [],
         resultMode: null,
         completedAt: null,
       });
@@ -777,6 +789,8 @@ function recomputeTournamentState() {
     return;
   }
 
+  normalizeTournamentHeatResults(state.tournament);
+
   const prelim = state.tournament.stages.preliminary;
   const finalStage = state.tournament.stages.final;
 
@@ -832,6 +846,7 @@ function computeStageStandings(stage, seedOrder) {
     seconds: 0,
     thirds: 0,
     fourths: 0,
+    dnfs: 0,
   }));
   const rowMap = new Map(rows.map((row) => [row.participantId, row]));
 
@@ -860,6 +875,17 @@ function computeStageStandings(stage, seedOrder) {
         row.fourths += 1;
       }
     });
+
+    getDidNotFinishLanes(heat).forEach((lane) => {
+      const participantId = getLaneAssignment(heat, lane)?.participantId;
+      const row = rowMap.get(participantId);
+      if (!row) {
+        return;
+      }
+
+      row.heats += 1;
+      row.dnfs += 1;
+    });
   });
 
   rows.sort((left, right) => {
@@ -868,6 +894,7 @@ function computeStageStandings(stage, seedOrder) {
       right.firsts - left.firsts ||
       right.seconds - left.seconds ||
       right.thirds - left.thirds ||
+      left.dnfs - right.dnfs ||
       left.fourths - right.fourths ||
       (seedMap.get(left.participantId) || 0) - (seedMap.get(right.participantId) || 0)
     );
@@ -880,7 +907,48 @@ function computeStageStandings(stage, seedOrder) {
 }
 
 function isHeatComplete(heat) {
-  return heat.finishOrder.length === heat.laneAssignments.length;
+  return hasValidHeatResult(heat, heat?.finishOrder || [], getDidNotFinishLanes(heat));
+}
+
+function normalizeTournamentHeatResults(tournament) {
+  const stages = [tournament?.stages?.preliminary, tournament?.stages?.final].filter(Boolean);
+  stages.forEach((stage) => {
+    stage.heats?.forEach((heat) => {
+      if (!Array.isArray(heat.finishOrder)) {
+        heat.finishOrder = [];
+      }
+
+      if (!Array.isArray(heat.didNotFinish)) {
+        heat.didNotFinish = [];
+      }
+    });
+  });
+}
+
+function getDidNotFinishLanes(heat) {
+  return Array.isArray(heat?.didNotFinish) ? heat.didNotFinish : [];
+}
+
+function hasValidHeatResult(heat, finishOrder, didNotFinish = []) {
+  const expectedLanes = heat?.laneAssignments?.map((entry) => entry.lane).sort((left, right) => left - right) || [];
+  if (!expectedLanes.length) {
+    return false;
+  }
+
+  const finishLanes = Array.isArray(finishOrder) ? finishOrder : [];
+  const dnfLanes = Array.isArray(didNotFinish) ? didNotFinish : [];
+  const submittedLanes = [...finishLanes, ...dnfLanes];
+  const uniqueSubmitted = new Set(submittedLanes);
+  if (uniqueSubmitted.size !== submittedLanes.length) {
+    return false;
+  }
+
+  const expectedSet = new Set(expectedLanes);
+  if (!submittedLanes.every((lane) => expectedSet.has(lane))) {
+    return false;
+  }
+
+  return JSON.stringify([...submittedLanes].sort((left, right) => left - right)) === JSON.stringify(expectedLanes);
 }
 
 function getHeatContextById(heatId) {
@@ -939,6 +1007,8 @@ function ensureDraftForHeat(heatId) {
     runtime.resultDraft = {
       heatId,
       finishOrder: [],
+      didNotFinish: [],
+      sequence: [],
     };
   }
 
@@ -949,7 +1019,23 @@ function clearDraft() {
   runtime.resultDraft = {
     heatId: null,
     finishOrder: [],
+    didNotFinish: [],
+    sequence: [],
   };
+}
+
+function removeLaneFromDraft(draft, lane) {
+  const finishIndex = draft.finishOrder.indexOf(lane);
+  if (finishIndex !== -1) {
+    draft.finishOrder.splice(finishIndex, 1);
+  }
+
+  const dnfIndex = draft.didNotFinish.indexOf(lane);
+  if (dnfIndex !== -1) {
+    draft.didNotFinish.splice(dnfIndex, 1);
+  }
+
+  draft.sequence = draft.sequence.filter((entry) => entry.lane !== lane);
 }
 
 function addPlacementToDraft(heatId, lane) {
@@ -963,16 +1049,51 @@ function addPlacementToDraft(heatId, lane) {
     return;
   }
 
+  removeLaneFromDraft(draft, lane);
   draft.finishOrder.push(lane);
+  draft.sequence.push({ lane, kind: "finish" });
+  render();
+}
+
+function toggleDidNotFinishInDraft(heatId, lane) {
+  const context = getHeatContextById(heatId);
+  if (!context || isHeatComplete(context.heat)) {
+    return;
+  }
+
+  const draft = ensureDraftForHeat(heatId);
+  if (draft.finishOrder.includes(lane)) {
+    return;
+  }
+
+  const isMarkedDidNotFinish = draft.didNotFinish.includes(lane);
+  removeLaneFromDraft(draft, lane);
+  if (!isMarkedDidNotFinish) {
+    draft.didNotFinish.push(lane);
+    draft.sequence.push({ lane, kind: "dnf" });
+  }
   render();
 }
 
 function removeLastDraftPlacement() {
-  if (!runtime.resultDraft.finishOrder.length) {
+  const lastAction = runtime.resultDraft.sequence.at(-1);
+  if (!lastAction) {
     return;
   }
 
-  runtime.resultDraft.finishOrder.pop();
+  runtime.resultDraft.sequence.pop();
+  if (lastAction.kind === "finish") {
+    const index = runtime.resultDraft.finishOrder.lastIndexOf(lastAction.lane);
+    if (index !== -1) {
+      runtime.resultDraft.finishOrder.splice(index, 1);
+    }
+    return;
+  }
+
+  const dnfIndex = runtime.resultDraft.didNotFinish.lastIndexOf(lastAction.lane);
+  if (dnfIndex !== -1) {
+    runtime.resultDraft.didNotFinish.splice(dnfIndex, 1);
+  }
 }
 
 function commitDraftResult(heatId) {
@@ -981,43 +1102,76 @@ function commitDraftResult(heatId) {
     return;
   }
 
-  const expectedLength = context.heat.laneAssignments.length;
   const draft = ensureDraftForHeat(heatId);
-  if (draft.finishOrder.length !== expectedLength) {
+  if (!hasValidHeatResult(context.heat, draft.finishOrder, draft.didNotFinish)) {
     return;
   }
 
-  recordHeatResult(heatId, draft.finishOrder, "manual");
+  recordHeatResult(heatId, draft.finishOrder, "manual", draft.didNotFinish);
 }
 
-function setDraftOrder(heatId, finishOrder) {
+function setDraftOrder(heatId, finishOrder, didNotFinish = []) {
   runtime.resultDraft = {
     heatId,
     finishOrder: [...finishOrder],
+    didNotFinish: [...didNotFinish],
+    sequence: [
+      ...finishOrder.map((lane) => ({ lane, kind: "finish" })),
+      ...didNotFinish.map((lane) => ({ lane, kind: "dnf" })),
+    ],
   };
 }
 
-function recordHeatResult(heatId, finishOrder, mode) {
+function getDetectedFinishOrder(heat) {
+  const activeLanes = new Set(heat.laneAssignments.map((entry) => entry.lane));
+  return runtime.detector.triggerTimes
+    .map((time, index) => ({ lane: index + 1, time }))
+    .filter((entry) => entry.time !== null && activeLanes.has(entry.lane))
+    .sort((left, right) => left.time - right.time)
+    .map((entry) => entry.lane);
+}
+
+function applyDetectedOrderToDraft(heat) {
+  const detectedFinishOrder = getDetectedFinishOrder(heat);
+  if (!detectedFinishOrder.length) {
+    return detectedFinishOrder;
+  }
+
+  const activeLanes = new Set(heat.laneAssignments.map((entry) => entry.lane));
+  const draft = ensureDraftForHeat(heat.id);
+  const detectedLanes = new Set(detectedFinishOrder);
+  const manualFinishOrder = draft.finishOrder.filter(
+    (lane) => activeLanes.has(lane) && !detectedLanes.has(lane),
+  );
+  const didNotFinish = draft.didNotFinish.filter(
+    (lane) => activeLanes.has(lane) && !detectedLanes.has(lane),
+  );
+
+  setDraftOrder(heat.id, [...detectedFinishOrder, ...manualFinishOrder], didNotFinish);
+  return detectedFinishOrder;
+}
+
+function recordHeatResult(heatId, finishOrder, mode, didNotFinish = []) {
   const context = getHeatContextById(heatId);
   if (!context) {
     return;
   }
 
-  const expectedLanes = context.heat.laneAssignments.map((entry) => entry.lane).sort((left, right) => left - right);
-  const submittedLanes = [...finishOrder].sort((left, right) => left - right);
-  if (JSON.stringify(expectedLanes) !== JSON.stringify(submittedLanes)) {
+  if (!hasValidHeatResult(context.heat, finishOrder, didNotFinish)) {
     return;
   }
 
   const replayHeat = {
     ...context.heat,
     finishOrder: [...finishOrder],
+    didNotFinish: [...didNotFinish],
     resultMode: mode,
   };
   finalizeReplayForHeat(heatId, replayHeat, getReplayWindowForHeat(heatId)).catch(() => {});
 
   mutateState(`Recorded result for ${labelHeat(context.heat)}`, () => {
     context.heat.finishOrder = [...finishOrder];
+    context.heat.didNotFinish = [...didNotFinish];
     context.heat.resultMode = mode;
     context.heat.completedAt = new Date().toISOString();
     state.presentation.mode = "result";
@@ -1036,6 +1190,7 @@ function clearHeatResult(heatId, shouldTrackHistory = false) {
 
   const action = () => {
     context.heat.finishOrder = [];
+    context.heat.didNotFinish = [];
     context.heat.resultMode = null;
     context.heat.completedAt = null;
   };
@@ -1073,13 +1228,19 @@ function labelHeat(heat) {
 }
 
 function formatFinishOrder(heat) {
-  return heat.finishOrder
+  const placements = (heat.finishOrder || [])
     .map((lane, index) => {
       const participantId = getLaneAssignment(heat, lane)?.participantId;
       const participant = getParticipantById(participantId);
       return `${ordinal(index + 1)} ${participant?.name || `Lane ${lane}`}`;
-    })
-    .join(" · ");
+    });
+  const didNotFinish = getDidNotFinishLanes(heat).map((lane) => {
+    const participantId = getLaneAssignment(heat, lane)?.participantId;
+    const participant = getParticipantById(participantId);
+    return `DNF ${participant?.name || `Lane ${lane}`}`;
+  });
+
+  return [...placements, ...didNotFinish].join(" · ");
 }
 
 function ordinal(position) {
@@ -1259,6 +1420,7 @@ function renderCurrentHeat() {
         <div class="lane-list">
           ${renderCurrentHeatLaneEntries(resultHeat, {
             placementMap: new Map(resultHeat.finishOrder.map((lane, index) => [lane, index + 1])),
+            didNotFinishSet: new Set(getDidNotFinishLanes(resultHeat)),
           })}
         </div>
       </div>
@@ -1294,9 +1456,10 @@ function renderCurrentHeat() {
 
   const draft = ensureDraftForHeat(currentHeat.id);
   const placementMap = new Map(draft.finishOrder.map((lane, index) => [lane, index + 1]));
+  const didNotFinishSet = new Set(draft.didNotFinish);
   const nextPlacement = draft.finishOrder.length + 1;
-  const maxPlacement = currentHeat.laneAssignments.length;
-  const finishOrderSummary = renderFinishOrderSummary(currentHeat, draft.finishOrder);
+  const finishOrderSummary = renderFinishOrderSummary(currentHeat, draft.finishOrder, draft.didNotFinish);
+  const canCommitDraft = hasValidHeatResult(currentHeat, draft.finishOrder, draft.didNotFinish);
   setCurrentHeatActions({ showArmDetector: true });
 
   elements.currentHeatCard.className = "current-heat-card";
@@ -1312,16 +1475,15 @@ function renderCurrentHeat() {
         heatId: currentHeat.id,
         nextPlacement,
         placementMap,
+        didNotFinishSet,
         interactive: true,
       })}
     </div>
     <div class="placement-strip">${finishOrderSummary}</div>
     <div class="button-row">
-      <button class="ghost-button" data-back-draft ${draft.finishOrder.length ? "" : "disabled"}>Back One</button>
-      <button class="ghost-button" data-clear-draft ${draft.finishOrder.length ? "" : "disabled"}>Clear Order</button>
-      <button class="primary-button" data-commit-draft="${currentHeat.id}" ${
-        draft.finishOrder.length === currentHeat.laneAssignments.length ? "" : "disabled"
-      }>
+      <button class="ghost-button" data-back-draft ${draft.sequence.length ? "" : "disabled"}>Back One</button>
+      <button class="ghost-button" data-clear-draft ${draft.sequence.length ? "" : "disabled"}>Clear Order</button>
+      <button class="primary-button" data-commit-draft="${currentHeat.id}" ${canCommitDraft ? "" : "disabled"}>
         Record Result
       </button>
     </div>
@@ -1412,12 +1574,20 @@ function confirmRerunHeat() {
 
 function renderCurrentHeatLaneEntries(
   heat,
-  { heatId = null, nextPlacement = null, placementMap = new Map(), interactive = false, compact = false } = {},
+  {
+    heatId = null,
+    nextPlacement = null,
+    placementMap = new Map(),
+    didNotFinishSet = new Set(),
+    interactive = false,
+    compact = false,
+  } = {},
 ) {
   return heat.laneAssignments
     .map((entry) => {
       const participant = getParticipantById(entry.participantId);
       const placement = placementMap.get(entry.lane);
+      const isDidNotFinish = didNotFinishSet.has(entry.lane);
 
       return `
         <div class="lane-entry${compact ? " compact" : ""}">
@@ -1431,15 +1601,26 @@ function renderCurrentHeatLaneEntries(
               ? `<div class="pill good">${ordinal(placement)}</div>`
               : interactive
                 ? `
-                  <button
-                    class="lane-action lane-${entry.lane}"
-                    data-heat-id="${heatId}"
-                    data-add-placement="${entry.lane}"
-                  >
-                    Mark ${ordinal(nextPlacement)}
-                  </button>
+                  <div class="lane-entry-actions">
+                    <button
+                      class="lane-action lane-${entry.lane}"
+                      data-heat-id="${heatId}"
+                      data-add-placement="${entry.lane}"
+                    >
+                      Mark ${ordinal(nextPlacement)}
+                    </button>
+                    <button
+                      class="ghost-button lane-action-dnf${isDidNotFinish ? " is-active" : ""}"
+                      data-heat-id="${heatId}"
+                      data-toggle-dnf="${entry.lane}"
+                    >
+                      ${isDidNotFinish ? "Clear DNF" : "Mark DNF"}
+                    </button>
+                  </div>
                 `
-                : ""
+                : isDidNotFinish
+                  ? `<div class="pill warn">DNF</div>`
+                  : ""
           }
         </div>
       `;
@@ -1447,17 +1628,21 @@ function renderCurrentHeatLaneEntries(
     .join("");
 }
 
-function renderFinishOrderSummary(heat, finishOrder = heat.finishOrder) {
-  if (!finishOrder.length) {
-    return `<span class="subtle">Choose finish order from 1st through ${ordinal(heat.laneAssignments.length)}.</span>`;
+function renderFinishOrderSummary(heat, finishOrder = heat.finishOrder, didNotFinish = getDidNotFinishLanes(heat)) {
+  const placementChips = finishOrder.map((lane, index) => {
+    const participantId = getLaneAssignment(heat, lane)?.participantId;
+    return `<span class="placement-chip">${ordinal(index + 1)} · ${escapeHtml(describeParticipant(participantId))}</span>`;
+  });
+  const didNotFinishChips = didNotFinish.map((lane) => {
+    const participantId = getLaneAssignment(heat, lane)?.participantId;
+    return `<span class="placement-chip dnf">DNF · ${escapeHtml(describeParticipant(participantId))}</span>`;
+  });
+
+  if (!placementChips.length && !didNotFinishChips.length) {
+    return `<span class="subtle">Choose finish order and mark non-finishers as DNF.</span>`;
   }
 
-  return finishOrder
-    .map((lane, index) => {
-      const participantId = getLaneAssignment(heat, lane)?.participantId;
-      return `<span class="placement-chip">${ordinal(index + 1)} · ${escapeHtml(describeParticipant(participantId))}</span>`;
-    })
-    .join("");
+  return [...placementChips, ...didNotFinishChips].join("");
 }
 
 function renderRaceManagerReplay(resultHeat) {
@@ -1531,6 +1716,7 @@ function renderStageSection(stage, currentHeat) {
                 <th>1st</th>
                 <th>2nd</th>
                 <th>3rd</th>
+                <th>DNF</th>
                 <th>4th</th>
               </tr>
             </thead>
@@ -1546,6 +1732,7 @@ function renderStageSection(stage, currentHeat) {
                       <td>${row.firsts}</td>
                       <td>${row.seconds}</td>
                       <td>${row.thirds}</td>
+                      <td>${row.dnfs}</td>
                       <td>${row.fourths}</td>
                     </tr>
                   `;
@@ -1893,8 +2080,8 @@ function getReplayWindowForHeat(heatId) {
     const triggerTimes = runtime.detector.triggerTimes.filter((value) => value !== null);
     const firstTriggerMs = Math.min(...triggerTimes);
     const lastTriggerMs = Math.max(...triggerTimes);
-    const clipStartSec = Math.max(0, (firstTriggerMs - runtime.replay.startedAtMs - 1000) / 1000);
-    const clipEndSec = Math.max(clipStartSec + 0.5, (lastTriggerMs - runtime.replay.startedAtMs + 1000) / 1000);
+    const clipStartSec = Math.max(0, (firstTriggerMs - runtime.replay.startedAtMs - 500) / 1000);
+    const clipEndSec = Math.max(clipStartSec + 0.5, (lastTriggerMs - runtime.replay.startedAtMs + 100) / 1000);
     return {
       heatId,
       clipStartSec,
@@ -1946,7 +2133,7 @@ async function finalizeReplayForHeat(heatId, heat, replayWindow) {
           heatId,
           heatLabel: labelHeat(heat),
           stageLabel: heat.stageLabel,
-          finishSummary: formatLaneOrderForMessage(heat, heat.finishOrder),
+          finishSummary: formatFinishOrder(heat),
           clipStartSec: replayWindow?.clipStartSec ?? 0,
           clipEndSec: replayWindow?.clipEndSec ?? null,
           blob: replayBlob,
@@ -2047,7 +2234,7 @@ function armDetector() {
 
   clearDraft();
   resetDetector(
-    `Watching ${labelHeat(currentHeat)}. Camera armed and ready to race. ${currentHeat.laneAssignments.length} active lanes need to cross the finish band to capture complete order.`,
+    `Watching ${labelHeat(currentHeat)}. Camera armed and ready to race. Mark any non-finishers as DNF when recording.`,
   );
   runtime.detector.armed = true;
   runtime.detector.armedHeatId = currentHeat.id;
@@ -2218,6 +2405,8 @@ function processVideoFrame(now) {
     return;
   }
 
+  let draftChanged = false;
+
   currentHeat.laneAssignments.forEach((entry) => {
     const laneIndex = entry.lane - 1;
     const score = runtime.detector.lastScores[laneIndex];
@@ -2230,11 +2419,17 @@ function processVideoFrame(now) {
 
     if (runtime.detector.hotFrames[laneIndex] >= 2 && !runtime.detector.triggerTimes[laneIndex]) {
       runtime.detector.triggerTimes[laneIndex] = now;
+      draftChanged = true;
       if (!runtime.detector.firstTriggerAt) {
         runtime.detector.firstTriggerAt = now;
       }
     }
   });
+
+  if (draftChanged) {
+    applyDetectedOrderToDraft(currentHeat);
+    renderCurrentHeat();
+  }
 
   renderLaneScores();
 
@@ -2259,17 +2454,15 @@ function processVideoFrame(now) {
   }
 
   if (timeoutReached) {
-    resetDetector(`Only ${triggeredCount} of ${requiredCount} lanes triggered. Enter finish order manually for ${labelHeat(currentHeat)}.`);
+    runtime.replay.pendingWindow = getReplayWindowForHeat(currentHeat.id);
+    const finishOrder = applyDetectedOrderToDraft(currentHeat);
+    renderCurrentHeat();
+    resetDetector(`Only ${triggeredCount} of ${requiredCount} lanes triggered. Kept detected places: ${formatLaneOrderForMessage(currentHeat, finishOrder)}. Mark the remaining racers or DNFs, then record ${labelHeat(currentHeat)}.`);
   }
 }
 
 function finalizeDetectedOrder(heat) {
-  const activeLanes = new Set(heat.laneAssignments.map((entry) => entry.lane));
-  const finishOrder = runtime.detector.triggerTimes
-    .map((time, index) => ({ lane: index + 1, time }))
-    .filter((entry) => entry.time !== null && activeLanes.has(entry.lane))
-    .sort((left, right) => left.time - right.time)
-    .map((entry) => entry.lane);
+  const finishOrder = applyDetectedOrderToDraft(heat);
 
   runtime.detector.finished = true;
   runtime.replay.pendingWindow = getReplayWindowForHeat(heat.id);
@@ -2282,7 +2475,7 @@ function finalizeDetectedOrder(heat) {
 
   setDraftOrder(heat.id, finishOrder);
   resetDetector(`${labelHeat(heat)} detected: ${formatLaneOrderForMessage(heat, finishOrder)}. Review and record when ready.`);
-  render();
+  renderCurrentHeat();
 }
 
 function formatLaneOrderForMessage(heat, finishOrder) {

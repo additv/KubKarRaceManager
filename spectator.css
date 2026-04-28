@@ -373,6 +373,7 @@ body {
 .place-pill.second { background: rgba(229, 231, 235, 0.18); color: var(--second); }
 .place-pill.third { background: rgba(251, 146, 60, 0.18); color: var(--third); }
 .place-pill.fourth { background: rgba(239, 68, 68, 0.16); color: #fda4af; }
+.place-pill.dnf { background: rgba(239, 68, 68, 0.2); color: #fecaca; }
 
 .standings-shell {
   display: grid;

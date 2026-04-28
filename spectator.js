@@ -383,6 +383,7 @@ function placeClass(place) {
     "2nd": "second",
     "3rd": "third",
     "4th": "fourth",
+    DNF: "dnf",
   }[place] || "";
 }
 
@@ -567,11 +568,13 @@ function configureReplayWindow(video, clipStartSec, clipEndSec) {
 }
 
 function getPlacingsForHeat(state, heat) {
-  if (!heat?.finishOrder?.length) {
+  const finishOrder = Array.isArray(heat?.finishOrder) ? heat.finishOrder : [];
+  const didNotFinish = getDidNotFinishLanes(heat);
+  if (!finishOrder.length && !didNotFinish.length) {
     return [];
   }
 
-  return heat.finishOrder.map((lane, index) => {
+  const placements = finishOrder.map((lane, index) => {
     const assignment = heat.laneAssignments.find((entry) => entry.lane === lane);
     const participant = getParticipantById(state, assignment?.participantId);
     return {
@@ -583,6 +586,21 @@ function getPlacingsForHeat(state, heat) {
       points: [4, 3, 2, 1][index] || 0,
     };
   });
+
+  const dnfPlacements = didNotFinish.map((lane) => {
+    const assignment = heat.laneAssignments.find((entry) => entry.lane === lane);
+    const participant = getParticipantById(state, assignment?.participantId);
+    return {
+      participantId: assignment?.participantId || null,
+      place: "DNF",
+      lane,
+      name: participant?.name || "Unknown racer",
+      carName: participant?.carName || "",
+      points: 0,
+    };
+  });
+
+  return [...placements, ...dnfPlacements];
 }
 
 function getActiveStage(state) {
@@ -673,7 +691,33 @@ function describeParticipant(state, participantId) {
 }
 
 function isHeatComplete(heat) {
-  return Boolean(heat?.finishOrder?.length && heat.finishOrder.length === heat.laneAssignments.length);
+  return hasValidHeatResult(heat, heat?.finishOrder || [], getDidNotFinishLanes(heat));
+}
+
+function getDidNotFinishLanes(heat) {
+  return Array.isArray(heat?.didNotFinish) ? heat.didNotFinish : [];
+}
+
+function hasValidHeatResult(heat, finishOrder, didNotFinish = []) {
+  const expectedLanes = heat?.laneAssignments?.map((entry) => entry.lane).sort((left, right) => left - right) || [];
+  if (!expectedLanes.length) {
+    return false;
+  }
+
+  const finishLanes = Array.isArray(finishOrder) ? finishOrder : [];
+  const dnfLanes = Array.isArray(didNotFinish) ? didNotFinish : [];
+  const submittedLanes = [...finishLanes, ...dnfLanes];
+  const uniqueSubmitted = new Set(submittedLanes);
+  if (uniqueSubmitted.size !== submittedLanes.length) {
+    return false;
+  }
+
+  const expectedSet = new Set(expectedLanes);
+  if (!submittedLanes.every((lane) => expectedSet.has(lane))) {
+    return false;
+  }
+
+  return JSON.stringify([...submittedLanes].sort((left, right) => left - right)) === JSON.stringify(expectedLanes);
 }
 
 function getStageProgress(stage) {

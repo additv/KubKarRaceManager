@@ -532,6 +532,12 @@ label span {
   font-weight: 700;
 }
 
+.placement-chip.dnf {
+  color: var(--warn);
+  border-color: rgba(179, 98, 0, 0.25);
+  background: rgba(179, 98, 0, 0.12);
+}
+
 .lane-entry,
 .score-chip {
   display: grid;
@@ -606,6 +612,13 @@ label span {
   min-width: 6rem;
 }
 
+.lane-entry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  justify-content: end;
+}
+
 .lane-action.lane-1 {
   background: var(--lane-1);
 }
@@ -620,6 +633,18 @@ label span {
 
 .lane-action.lane-4 {
   background: var(--lane-4);
+}
+
+.lane-action-dnf {
+  min-width: 6rem;
+  color: var(--warn);
+  border-color: rgba(179, 98, 0, 0.26);
+  background: rgba(179, 98, 0, 0.08);
+}
+
+.lane-action-dnf.is-active {
+  background: rgba(179, 98, 0, 0.2);
+  border-color: rgba(179, 98, 0, 0.36);
 }
 
 .camera-stage {
@@ -1040,6 +1065,14 @@ label span {
 
   .lane-action {
     min-width: 5.2rem;
+  }
+
+  .lane-entry-actions {
+    gap: 0.3rem;
+  }
+
+  .lane-action-dnf {
+    min-width: 5.4rem;
   }
 
   .readiness-banner,
