@@ -1,3 +1,4 @@
+import logoUrl from "./logo.png";
 import { loadLatestReplay } from "./replay-store.js";
 
 const STORAGE_KEY = "kubkar-race-control-state-v2";
@@ -244,7 +245,7 @@ function renderLiveLayout(snapshot) {
           <article class="glass-panel standings-panel">
             <div class="panel-header">
               <div>
-                <img class="panel-logo" src="./logo.png" alt="Kub Kar Race" />
+                <img class="panel-logo" src="${logoUrl}" alt="Kub Kar Race" />
                 <p class="panel-kicker">${escapeHtml(snapshot.activeStage?.label || "Current")} Standings</p>
                 <h3>${escapeHtml(getStageProgress(snapshot.activeStage))}</h3>
               </div>
@@ -302,7 +303,7 @@ function renderResultLayout(snapshot) {
           <article class="glass-panel standings-panel">
             <div class="panel-header">
               <div>
-                <img class="panel-logo" src="./logo.png" alt="Kub Kar Race" />
+                <img class="panel-logo" src="${logoUrl}" alt="Kub Kar Race" />
                 <p class="panel-kicker">${escapeHtml(snapshot.activeStage?.label || "Current")} Standings</p>
                 <h3>${escapeHtml(snapshot.resultHeat ? labelHeat(snapshot.resultHeat) : "Official Result")}</h3>
               </div>

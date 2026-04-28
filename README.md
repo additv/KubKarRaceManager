@@ -54,6 +54,21 @@ Use `Move To Next Heat` in the control UI to bring the spectator screen back fro
 
 If you want the spectator screen to reuse the same live camera feed as the operator view, open it from the main UI with `Open Spectator Screen`. Browsers often block the same camera from being opened independently in two tabs.
 
+## GitHub Pages
+
+This repo now includes a GitHub Pages workflow and builds with relative asset paths, so it can be hosted from a repository subpath such as `https://<owner>.github.io/<repo>/`.
+
+To publish it:
+
+1. Push the repository to GitHub.
+2. In GitHub, open `Settings` -> `Pages`.
+3. Set the source to `GitHub Actions`.
+4. Push to `main` or run the `Deploy GitHub Pages` workflow manually.
+
+Once deployed, the operator view is the site root and the spectator view is available at `spectator.html` under the same Pages URL.
+
+Because GitHub Pages is served over HTTPS, browser camera access can work there as long as the site has permission to use the camera.
+
 ## Tournament format
 
 This app now targets the format below:
